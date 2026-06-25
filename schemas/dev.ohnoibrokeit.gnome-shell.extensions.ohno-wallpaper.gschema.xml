@@ -37,11 +37,6 @@
       <summary>Shuffle token</summary>
       <description>Incremented by the preferences UI to request an immediate wallpaper refresh.</description>
     </key>
-    <key name="cache-directory" type="s">
-      <default>''</default>
-      <summary>Generated wallpaper cache directory</summary>
-      <description>Directory for generated spanned wallpaper files. Empty uses the user cache directory.</description>
-    </key>
     <key name="wallhaven-enabled" type="b">
       <default>false</default>
       <summary>Enable Wallhaven downloads</summary>
@@ -102,6 +97,12 @@
       <range min="0" max="1440"/>
       <summary>Wallhaven refresh interval</summary>
       <description>Minutes between Wallhaven download attempts. Zero disables timed downloads.</description>
+    </key>
+    <key name="wallhaven-keep" type="i">
+      <default>50</default>
+      <range min="0" max="10000"/>
+      <summary>Maximum Wallhaven downloads to keep</summary>
+      <description>Newest downloaded images to retain per Wallhaven directory; older ones are pruned after each download so the directory cannot grow forever. Zero keeps everything.</description>
     </key>
     <key name="wallhaven-fetch-token" type="i">
       <default>0</default>

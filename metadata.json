@@ -1,9 +1,9 @@
 {
   "uuid": "ohno-wallpaper@ohnoibrokeit.dev",
   "name": "Oh No Wallpaper",
-  "description": "Per-monitor wallpaper rotation with optional Wallhaven downloads.",
+  "description": "Per-monitor wallpaper rotation (rendered with native background actors) and optional Wallhaven downloads.",
   "shell-version": ["50"],
   "settings-schema": "dev.ohnoibrokeit.gnome-shell.extensions.ohno-wallpaper",
   "url": "https://github.com/OhNoIBrokeIt/ohno-wallpaper",
-  "version": 1
+  "version": 4
 }

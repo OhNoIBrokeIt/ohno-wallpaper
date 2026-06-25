@@ -2,10 +2,17 @@
 
 Experimental GNOME wallpaper manager for multi-monitor setups.
 
-The extension builds a single spanned wallpaper image from per-monitor source
-directories, then points GNOME at that generated image. This avoids depending
-on private GNOME Shell background actor internals while still giving each
-monitor its own wallpaper source.
+The extension renders one native background actor (`Meta.BackgroundActor` +
+`Meta.Background`) per monitor, each pointed at an image picked from that
+monitor's source directory, layered into GNOME Shell's background group. Each
+monitor is scaled on the GPU, so rotating wallpapers costs no image compositing
+or re-encoding. It also keeps the session wallpaper (overview, lock screen)
+pointed at the primary monitor's current image.
+
+> Note: this drives GNOME Shell's background actors directly, which are private
+> internals. Re-verify after each GNOME Shell upgrade. An earlier version
+> composited a single spanned PNG to avoid this; that approach was dropped
+> because applying the large image on every rotation was the main source of lag.
 
 Configure it with `gsettings`:
 

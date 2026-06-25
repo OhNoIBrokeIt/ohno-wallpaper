@@ -174,7 +174,6 @@ export default class OhNoWallpaperPrefs extends ExtensionPreferences {
         addEntry(directoriesGroup, settings, 'default-directory', 'Default directory', 'Fallback directory for monitors without a dedicated path.');
         for (const monitor of monitors)
             addMappedEntry(directoriesGroup, settings, 'monitor-directories', monitor, 'local directory');
-        addEntry(directoriesGroup, settings, 'cache-directory', 'Generated image cache directory', 'Leave empty to use the default user cache directory.');
 
         const wallhavenGroup = new Adw.PreferencesGroup({
             title: 'Wallhaven',
