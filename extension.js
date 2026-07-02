@@ -8,6 +8,13 @@ import Soup from 'gi://Soup?version=3.0';
 import {Extension as ExtensionBase} from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
+// Directory scans and prunes run async so a large or slow (network) tree can
+// never stall the compositor's main loop.
+Gio._promisify(Gio.File.prototype, 'enumerate_children_async');
+Gio._promisify(Gio.File.prototype, 'delete_async');
+Gio._promisify(Gio.FileEnumerator.prototype, 'next_files_async');
+Gio._promisify(Gio.FileEnumerator.prototype, 'close_async');
+
 const BACKGROUND_SCHEMA = 'org.gnome.desktop.background';
 const WALLHAVEN_SEARCH_URL = 'https://wallhaven.cc/api/v1/search';
 const MAX_SCAN_DEPTH = 6;
@@ -34,6 +41,7 @@ const DOWNLOAD_ONLY_KEYS = new Set([
     'wallhaven-sorting',
     'wallhaven-api-key',
     'wallhaven-keep',
+    'wallhaven-last-fetch',
 ]);
 const DISPLAY_CONFIG_XML = `<node>
     <interface name="org.gnome.Mutter.DisplayConfig">
@@ -61,6 +69,7 @@ export default class OhNoWallpaperExtension extends ExtensionBase {
         this._monitorConnectors = new Map();
         this._monitorScales = new Map();
         this._imageCache = new Map();
+        this._lastSelections = new Map();
         this._backgroundActors = [];
         this._obsoleteActors = new Set();
         this._refreshDeferFullscreen = false;
@@ -91,6 +100,15 @@ export default class OhNoWallpaperExtension extends ExtensionBase {
                 return;
             }
 
+            if (key === 'wallhaven-enabled') {
+                // Turning Wallhaven on should produce an image now, not
+                // after the download timer first fires (default: two hours).
+                if (this._settings.get_boolean('wallhaven-enabled'))
+                    this._fetchWallhaven(false);
+                this._queueRefresh();
+                return;
+            }
+
             if (key === 'refresh-minutes' || key === 'wallhaven-refresh-minutes') {
                 this._scheduleTimers();
                 return;
@@ -111,7 +129,7 @@ export default class OhNoWallpaperExtension extends ExtensionBase {
 
         this._scheduleTimers();
         this._updateMonitorConnectors();
-        this._fetchWallhaven(true);
+        this._fetchWallhavenIfDue();
     }
 
     disable() {
@@ -141,6 +159,7 @@ export default class OhNoWallpaperExtension extends ExtensionBase {
         this._obsoleteActors = null;
         this._clearImageCache();
         this._imageCache = null;
+        this._lastSelections = null;
         this._settings = null;
         this._backgroundSettings = null;
         this._session = null;
@@ -213,12 +232,15 @@ export default class OhNoWallpaperExtension extends ExtensionBase {
 
             const shouldDeferFullscreen = this._refreshDeferFullscreen;
             this._refreshDeferFullscreen = false;
-            this._render(shouldDeferFullscreen);
+            this._render(shouldDeferFullscreen).catch(error => {
+                if (this._settings)
+                    logError(error, 'Oh No Wallpaper render failed');
+            });
             return GLib.SOURCE_REMOVE;
         });
     }
 
-    _render(deferFullscreen = false) {
+    async _render(deferFullscreen = false) {
         if (!this._settings || !this._settings.get_boolean('enabled')) {
             this._clearBackgroundActors();
             return;
@@ -233,6 +255,27 @@ export default class OhNoWallpaperExtension extends ExtensionBase {
             return;
         }
 
+        let paths;
+        try {
+            paths = await Promise.all(monitors.map((_monitor, index) => this._selectWallpaper(index)));
+        } catch (error) {
+            if (this._settings && !this._cancellable?.is_cancelled())
+                logError(error, 'Oh No Wallpaper failed to pick wallpapers');
+            return;
+        }
+
+        // The scans above yielded to the main loop; re-check the world before
+        // touching actors. A monitor change mid-scan gets a fresh refresh
+        // instead of stale paths. Reading _backgroundActors only after the
+        // awaits keeps overlapping renders from retiring the same set twice.
+        if (!this._settings)
+            return;
+
+        if (Main.layoutManager.monitors !== monitors) {
+            this._queueRefresh();
+            return;
+        }
+
         const group = Main.layoutManager._backgroundGroup;
         if (!group) {
             logError(new Error('background group unavailable'), 'Oh No Wallpaper cannot render');
@@ -244,7 +287,7 @@ export default class OhNoWallpaperExtension extends ExtensionBase {
         let primaryPath = null;
 
         for (let index = 0; index < monitors.length; index++) {
-            const path = this._selectWallpaper(index);
+            const path = paths[index];
             if (!path) {
                 console.log(`Oh No Wallpaper: no source image for monitor ${index}; leaving it on the previous background`);
                 continue;
@@ -340,11 +383,18 @@ export default class OhNoWallpaperExtension extends ExtensionBase {
         if (!this._backgroundSettings)
             return;
 
+        // Skip identical writes: every write lands in dconf and pokes the
+        // shell's own background machinery. (Watchers like gsettings monitor
+        // only fire on real changes either way.)
         const uri = Gio.File.new_for_path(path).get_uri();
-        this._backgroundSettings.set_string('picture-options', 'zoom');
-        this._backgroundSettings.set_string('picture-uri', uri);
+        if (this._backgroundSettings.get_string('picture-options') !== 'zoom')
+            this._backgroundSettings.set_string('picture-options', 'zoom');
 
-        if (this._backgroundSettings.settings_schema.has_key('picture-uri-dark'))
+        if (this._backgroundSettings.get_string('picture-uri') !== uri)
+            this._backgroundSettings.set_string('picture-uri', uri);
+
+        if (this._backgroundSettings.settings_schema.has_key('picture-uri-dark') &&
+            this._backgroundSettings.get_string('picture-uri-dark') !== uri)
             this._backgroundSettings.set_string('picture-uri-dark', uri);
     }
 
@@ -373,18 +423,25 @@ export default class OhNoWallpaperExtension extends ExtensionBase {
         return false;
     }
 
-    _selectWallpaper(monitorIndex) {
+    async _selectWallpaper(monitorIndex) {
         const directory = this._directoryForMonitor(monitorIndex);
         if (!directory)
             return null;
 
-        const images = this._listImagesCached(directory);
+        const images = await this._listImagesCached(directory);
         if (images.length === 0) {
             console.log(`Oh No Wallpaper: directory for monitor ${monitorIndex} contains no matching images: ${directory}`);
             return null;
         }
 
-        return images[Math.floor(Math.random() * images.length)];
+        // Avoid handing out the image already showing — or just picked for a
+        // sibling monitor sharing this directory — when alternatives exist.
+        const last = this._lastSelections?.get(directory);
+        const candidates = images.length > 1 ? images.filter(image => image !== last) : images;
+        const pick = candidates[Math.floor(Math.random() * candidates.length)];
+
+        this._lastSelections?.set(directory, pick);
+        return pick;
     }
 
     _directoryForMonitor(monitorIndex) {
@@ -537,13 +594,31 @@ export default class OhNoWallpaperExtension extends ExtensionBase {
         return null;
     }
 
-    _listImages(directory, depth, visited = null) {
+    async _listImages(directory, depth, visited = null) {
         const path = this._expandPath(directory);
         const file = Gio.File.new_for_path(path);
+        const recursive = this._settings.get_boolean('recursive');
+        const extensions = this._settings.get_strv('image-extensions').map(item => item.toLowerCase());
+        const images = [];
 
-        if (!file.query_exists(null)) {
-            console.log(`Oh No Wallpaper: configured directory does not exist: ${path}`);
-            return [];
+        let enumerator;
+        try {
+            enumerator = await file.enumerate_children_async(
+                'standard::name,standard::type',
+                Gio.FileQueryInfoFlags.NONE,
+                GLib.PRIORITY_DEFAULT,
+                this._cancellable
+            );
+        } catch (error) {
+            if (error.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED))
+                throw error;
+
+            if (error.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.NOT_FOUND))
+                console.log(`Oh No Wallpaper: configured directory does not exist: ${path}`);
+            else
+                logError(error, `Oh No Wallpaper failed to scan ${path}`);
+
+            return images;
         }
 
         // Record every directory actually scanned so the caller can watch them
@@ -551,57 +626,61 @@ export default class OhNoWallpaperExtension extends ExtensionBase {
         if (visited)
             visited.add(path);
 
-        const recursive = this._settings.get_boolean('recursive');
-        const extensions = new Set(this._settings.get_strv('image-extensions').map(item => item.toLowerCase()));
-        const images = [];
-
         try {
-            const enumerator = file.enumerate_children(
-                'standard::name,standard::type',
-                Gio.FileQueryInfoFlags.NONE,
-                null
-            );
+            while (true) {
+                const infos = await enumerator.next_files_async(100, GLib.PRIORITY_DEFAULT, this._cancellable);
+                if (infos.length === 0)
+                    break;
 
-            let info;
-            while ((info = enumerator.next_file(null)) !== null) {
-                const name = info.get_name();
-                const childPath = GLib.build_filenamev([path, name]);
+                for (const info of infos) {
+                    const name = info.get_name();
+                    const childPath = GLib.build_filenamev([path, name]);
 
-                if (info.get_file_type() === Gio.FileType.DIRECTORY) {
-                    if (recursive && depth < MAX_SCAN_DEPTH)
-                        images.push(...this._listImages(childPath, depth + 1, visited));
-                    continue;
+                    if (info.get_file_type() === Gio.FileType.DIRECTORY) {
+                        if (recursive && depth < MAX_SCAN_DEPTH)
+                            images.push(...await this._listImages(childPath, depth + 1, visited));
+                        continue;
+                    }
+
+                    if (info.get_file_type() !== Gio.FileType.REGULAR)
+                        continue;
+
+                    const lowerName = name.toLowerCase();
+                    if (extensions.some(extension => lowerName.endsWith(extension)))
+                        images.push(childPath);
                 }
-
-                if (info.get_file_type() !== Gio.FileType.REGULAR)
-                    continue;
-
-                const lowerName = name.toLowerCase();
-                if ([...extensions].some(extension => lowerName.endsWith(extension)))
-                    images.push(childPath);
             }
-
-            enumerator.close(null);
         } catch (error) {
+            if (error.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED))
+                throw error;
+
             logError(error, `Oh No Wallpaper failed to scan ${path}`);
+        } finally {
+            enumerator.close_async(GLib.PRIORITY_DEFAULT, null).catch(() => {});
         }
 
         return images;
     }
 
-    _listImagesCached(directory) {
+    async _listImagesCached(directory) {
         const expanded = this._expandPath(directory);
         const cached = this._imageCache?.get(expanded);
         if (cached)
             return cached.images;
 
         const visited = new Set();
-        const images = this._listImages(expanded, 0, visited);
+        const images = await this._listImages(expanded, 0, visited);
 
         // Don't cache a missing/unreadable root (nothing was visited): re-probe
         // it next refresh instead of getting stuck on an empty listing.
         if (visited.size === 0 || !this._imageCache)
             return images;
+
+        // Two overlapping renders can race to scan the same directory; keep
+        // the listing that won and don't stack a second set of watches.
+        const raced = this._imageCache.get(expanded);
+        if (raced)
+            return raced.images;
 
         const monitors = this._watchDirectories(expanded, visited);
         this._imageCache.set(expanded, {images, monitors});
@@ -651,7 +730,8 @@ export default class OhNoWallpaperExtension extends ExtensionBase {
         this._imageCache.clear();
     }
 
-    _pruneDownloadDirectory(directory) {
+    // Never rejects: every await is wrapped, so callers may fire-and-forget.
+    async _pruneDownloadDirectory(directory) {
         if (!this._settings)
             return;
 
@@ -664,30 +744,39 @@ export default class OhNoWallpaperExtension extends ExtensionBase {
         const entries = [];
 
         try {
-            const enumerator = file.enumerate_children(
+            const enumerator = await file.enumerate_children_async(
                 'standard::name,standard::type,time::modified',
                 Gio.FileQueryInfoFlags.NONE,
-                null
+                GLib.PRIORITY_DEFAULT,
+                this._cancellable
             );
 
-            let info;
-            while ((info = enumerator.next_file(null)) !== null) {
-                if (info.get_file_type() !== Gio.FileType.REGULAR)
-                    continue;
+            try {
+                while (true) {
+                    const infos = await enumerator.next_files_async(100, GLib.PRIORITY_DEFAULT, this._cancellable);
+                    if (infos.length === 0)
+                        break;
 
-                const name = info.get_name().toLowerCase();
-                if (!extensions.some(extension => name.endsWith(extension)))
-                    continue;
+                    for (const info of infos) {
+                        if (info.get_file_type() !== Gio.FileType.REGULAR)
+                            continue;
 
-                entries.push({
-                    path: GLib.build_filenamev([directory, info.get_name()]),
-                    modified: info.get_attribute_uint64('time::modified'),
-                });
+                        const name = info.get_name().toLowerCase();
+                        if (!extensions.some(extension => name.endsWith(extension)))
+                            continue;
+
+                        entries.push({
+                            path: GLib.build_filenamev([directory, info.get_name()]),
+                            modified: info.get_attribute_uint64('time::modified'),
+                        });
+                    }
+                }
+            } finally {
+                enumerator.close_async(GLib.PRIORITY_DEFAULT, null).catch(() => {});
             }
-
-            enumerator.close(null);
         } catch (error) {
-            logError(error, `Oh No Wallpaper failed to scan download directory ${directory}`);
+            if (this._settings && !this._cancellable?.is_cancelled())
+                logError(error, `Oh No Wallpaper failed to scan download directory ${directory}`);
             return;
         }
 
@@ -698,15 +787,31 @@ export default class OhNoWallpaperExtension extends ExtensionBase {
         let pruned = 0;
         for (const entry of entries.slice(keep)) {
             try {
-                Gio.File.new_for_path(entry.path).delete(null);
+                await Gio.File.new_for_path(entry.path).delete_async(GLib.PRIORITY_DEFAULT, this._cancellable);
                 pruned++;
             } catch (error) {
-                logError(error, `Oh No Wallpaper failed to prune download ${entry.path}`);
+                if (this._settings && !this._cancellable?.is_cancelled())
+                    logError(error, `Oh No Wallpaper failed to prune download ${entry.path}`);
             }
         }
 
         if (pruned > 0)
             console.log(`Oh No Wallpaper: pruned ${pruned} old download(s) from ${directory} (keeping ${keep})`);
+    }
+
+    _fetchWallhavenIfDue() {
+        // enable() runs at every login AND every screen unlock, so an
+        // unconditional fetch here would hit the network and disk once per
+        // unlock. Only fetch when the configured interval has elapsed.
+        const intervalMinutes = this._settings.get_int('wallhaven-refresh-minutes');
+        if (intervalMinutes <= 0)
+            return; // Timed downloads are off; fetch via the manual button.
+
+        const last = this._settings.get_int64('wallhaven-last-fetch');
+        const now = Math.floor(GLib.get_real_time() / 1e6);
+
+        if (now - last >= intervalMinutes * 60 || last > now)
+            this._fetchWallhaven(true);
     }
 
     _fetchWallhaven(deferRefresh = true) {
@@ -732,6 +837,7 @@ export default class OhNoWallpaperExtension extends ExtensionBase {
         };
 
         this._wallhavenDownloadInProgress = true;
+        this._settings.set_int64('wallhaven-last-fetch', Math.floor(GLib.get_real_time() / 1e6));
         for (const job of jobs)
             this._fetchWallhavenJob(job, finish);
     }
@@ -772,44 +878,90 @@ export default class OhNoWallpaperExtension extends ExtensionBase {
     }
 
     _fetchWallhavenJob(job, finish) {
-        const message = Soup.Message.new('GET', this._wallhavenSearchUrl(job));
-        const apiKey = this._settings.get_string('wallhaven-api-key');
+        // With random sorting Wallhaven already returns a fresh set on page
+        // 1; guessing a deep page only risks overshooting narrow queries.
+        const sorting = this._settings.get_string('wallhaven-sorting');
+        const page = sorting === 'random' ? 1 : Math.floor(Math.random() * 10) + 1;
 
+        this._searchWallhaven(job, page, true, finish);
+    }
+
+    // Every exit path calls finish() exactly once — including synchronous
+    // dispatch failures — or _wallhavenDownloadInProgress wedges forever.
+    _searchWallhaven(job, page, allowPageRetry, finish) {
+        const url = this._wallhavenSearchUrl(job, page);
+        const message = Soup.Message.new('GET', url);
+
+        if (!message) {
+            logError(new Error(`invalid search URL: ${url}`), 'Oh No Wallpaper failed to query Wallhaven');
+            finish();
+            return;
+        }
+
+        const apiKey = this._settings.get_string('wallhaven-api-key');
         if (apiKey)
             message.request_headers.append('X-API-Key', apiKey);
 
-        this._session.send_and_read_async(
-            message,
-            GLib.PRIORITY_DEFAULT,
-            this._cancellable,
-            (session, result) => {
-                try {
-                    const bytes = session.send_and_read_finish(result);
-                    const payload = JSON.parse(new TextDecoder().decode(bytes.toArray()));
-                    const items = payload.data ?? [];
+        try {
+            this._session.send_and_read_async(
+                message,
+                GLib.PRIORITY_DEFAULT,
+                this._cancellable,
+                (session, result) => {
+                    try {
+                        const bytes = session.send_and_read_finish(result);
+                        const payload = JSON.parse(new TextDecoder().decode(bytes.toArray()));
+                        const items = payload.data ?? [];
 
-                    if (items.length === 0) {
+                        if (items.length === 0) {
+                            // A guessed page can overshoot a narrow query;
+                            // retry once inside the range the API reports.
+                            const lastPage = Number(payload.meta?.last_page ?? 0);
+                            if (allowPageRetry && lastPage >= 1 && page > lastPage) {
+                                this._searchWallhaven(job, Math.floor(Math.random() * lastPage) + 1, false, finish);
+                                return;
+                            }
+
+                            finish();
+                            return;
+                        }
+
+                        const item = items[Math.floor(Math.random() * items.length)];
+                        if (item?.path)
+                            this._downloadWallhavenImage(item.path, job.directory, finish);
+                        else
+                            finish();
+                    } catch (error) {
+                        if (this._settings && !this._cancellable?.is_cancelled())
+                            logError(error, 'Oh No Wallpaper failed to query Wallhaven');
                         finish();
-                        return;
                     }
-
-                    const item = items[Math.floor(Math.random() * items.length)];
-                    if (item?.path)
-                        this._downloadWallhavenImage(item.path, job.directory, finish);
-                    else
-                        finish();
-                } catch (error) {
-                    if (this._settings && !this._cancellable?.is_cancelled())
-                        logError(error, 'Oh No Wallpaper failed to query Wallhaven');
-                    finish();
                 }
-            }
-        );
+            );
+        } catch (error) {
+            logError(error, 'Oh No Wallpaper failed to query Wallhaven');
+            finish();
+        }
     }
 
     _downloadWallhavenImage(url, directory, finish) {
         const message = Soup.Message.new('GET', url);
 
+        if (!message) {
+            logError(new Error(`invalid image URL: ${url}`), 'Oh No Wallpaper failed to download');
+            finish();
+            return;
+        }
+
+        try {
+            this._sendDownloadRequest(message, url, directory, finish);
+        } catch (error) {
+            logError(error, `Oh No Wallpaper failed to download ${url}`);
+            finish();
+        }
+    }
+
+    _sendDownloadRequest(message, url, directory, finish) {
         this._session.send_and_read_async(
             message,
             GLib.PRIORITY_DEFAULT,
@@ -849,14 +1001,14 @@ export default class OhNoWallpaperExtension extends ExtensionBase {
         );
     }
 
-    _wallhavenSearchUrl(job) {
+    _wallhavenSearchUrl(job, page) {
         const params = {
             q: job.query,
             categories: this._settings.get_string('wallhaven-categories'),
             purity: this._settings.get_string('wallhaven-purity'),
             sorting: this._settings.get_string('wallhaven-sorting'),
             atleast: job.atleast,
-            page: String(Math.max(1, Math.floor(Math.random() * 10) + 1)),
+            page: String(Math.max(1, page)),
         };
 
         return `${WALLHAVEN_SEARCH_URL}?${Object.entries(params)

@@ -41,3 +41,8 @@ gsettings set dev.ohnoibrokeit.gnome-shell.extensions.ohno-wallpaper wallhaven-a
 
 Monitor keys prefer connector names from Mutter, such as `DP-1` or `HDMI-1`.
 Numeric keys like `0` and `1` work as fallbacks.
+
+Timed Wallhaven downloads are rate-limited across enables via the
+`wallhaven-last-fetch` timestamp: GNOME re-enables extensions on every screen
+unlock, and without the gate each unlock would trigger a download. The
+"Download now" button bypasses the gate.

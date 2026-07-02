@@ -109,5 +109,10 @@
       <summary>Wallhaven fetch token</summary>
       <description>Incremented by the preferences UI to request an immediate Wallhaven download.</description>
     </key>
+    <key name="wallhaven-last-fetch" type="x">
+      <default>0</default>
+      <summary>Last Wallhaven fetch time</summary>
+      <description>Unix timestamp of the last Wallhaven download attempt. Managed by the extension so re-enables (login, every screen unlock) do not re-download before the interval has elapsed.</description>
+    </key>
   </schema>
 </schemalist>

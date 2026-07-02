@@ -12,37 +12,48 @@ function addSwitch(group, settings, key, title, subtitle = null) {
     group.add(row);
 }
 
+// Entries commit on Enter/apply instead of per keystroke: every write lands
+// in dconf, and render-affecting keys queue work in the shell each time.
 function addEntry(group, settings, key, title, subtitle = null) {
-    const row = new Adw.EntryRow({title});
+    const row = new Adw.EntryRow({title, show_apply_button: true});
     if (subtitle)
         row.set_tooltip_text(subtitle);
 
-    settings.bind(key, row, 'text', Gio.SettingsBindFlags.DEFAULT);
+    const refresh = () => {
+        if (row.text !== settings.get_string(key))
+            row.text = settings.get_string(key);
+    };
+
+    row.connect('apply', () => {
+        settings.set_string(key, row.text);
+    });
+    settings.connect(`changed::${key}`, refresh);
+
+    refresh();
     group.add(row);
 }
 
 function addMappedEntry(group, settings, mapKey, monitor, title, subtitle = null) {
     const primaryKey = monitor.connector || String(monitor.index);
     const fallbackKey = String(monitor.index);
-    let refreshing = false;
     const row = new Adw.EntryRow({
         title: `${monitor.label} ${title}`,
+        show_apply_button: true,
     });
 
     if (subtitle)
         row.set_tooltip_text(subtitle);
 
-    const refresh = () => {
+    const currentValue = () => {
         const values = settings.get_value(mapKey).deep_unpack();
-        refreshing = true;
-        row.text = values[primaryKey] ?? values[fallbackKey] ?? '';
-        refreshing = false;
+        return values[primaryKey] ?? values[fallbackKey] ?? '';
+    };
+    const refresh = () => {
+        if (row.text !== currentValue())
+            row.text = currentValue();
     };
 
-    row.connect('changed', () => {
-        if (refreshing)
-            return;
-
+    row.connect('apply', () => {
         const values = settings.get_value(mapKey).deep_unpack();
         const value = row.text.trim();
 
@@ -63,33 +74,81 @@ function addMappedEntry(group, settings, mapKey, monitor, title, subtitle = null
 }
 
 function addSpin(group, settings, key, title, lower, upper, step, subtitle = null) {
-    const adjustment = new Gtk.Adjustment({
-        lower,
-        upper,
-        step_increment: step,
-        page_increment: step * 5,
-    });
-    const spin = new Gtk.SpinButton({
-        adjustment,
-        numeric: true,
-        valign: Gtk.Align.CENTER,
-    });
-    const row = new Adw.ActionRow({
+    const row = new Adw.SpinRow({
         title,
         subtitle,
-        activatable_widget: spin,
+        adjustment: new Gtk.Adjustment({
+            lower,
+            upper,
+            step_increment: step,
+            page_increment: step * 5,
+        }),
     });
 
-    spin.set_value(settings.get_int(key));
-    spin.connect('value-changed', () => {
-        settings.set_int(key, spin.get_value_as_int());
-    });
-    settings.connect(`changed::${key}`, () => {
-        if (spin.get_value_as_int() !== settings.get_int(key))
-            spin.set_value(settings.get_int(key));
+    settings.bind(key, row, 'value', Gio.SettingsBindFlags.DEFAULT);
+    group.add(row);
+}
+
+function addCombo(group, settings, key, title, options, subtitle = null) {
+    const row = new Adw.ComboRow({
+        title,
+        subtitle,
+        model: Gtk.StringList.new(options),
     });
 
-    row.add_suffix(spin);
+    const refresh = () => {
+        const index = options.indexOf(settings.get_string(key));
+        if (index >= 0 && row.selected !== index)
+            row.selected = index;
+    };
+
+    row.connect('notify::selected', () => {
+        const value = options[row.selected];
+        if (value && settings.get_string(key) !== value)
+            settings.set_string(key, value);
+    });
+    settings.connect(`changed::${key}`, refresh);
+
+    refresh();
+    group.add(row);
+}
+
+// Wallhaven bit-field settings ('111' = all three flags on) rendered as a
+// linked toggle group so the format can't be mistyped.
+function addBitfield(group, settings, key, title, labels, subtitle = null) {
+    const row = new Adw.ActionRow({title, subtitle});
+    const box = new Gtk.Box({
+        valign: Gtk.Align.CENTER,
+        css_classes: ['linked'],
+    });
+    const buttons = labels.map(label => new Gtk.ToggleButton({label}));
+    let refreshing = false;
+
+    const refresh = () => {
+        const bits = settings.get_string(key).padEnd(labels.length, '0');
+        refreshing = true;
+        buttons.forEach((button, index) => {
+            button.active = bits[index] === '1';
+        });
+        refreshing = false;
+    };
+    const write = () => {
+        if (refreshing)
+            return;
+
+        const bits = buttons.map(button => (button.active ? '1' : '0')).join('');
+        if (bits !== settings.get_string(key))
+            settings.set_string(key, bits);
+    };
+
+    for (const button of buttons) {
+        button.connect('toggled', write);
+        box.append(button);
+    }
+
+    settings.connect(`changed::${key}`, refresh);
+    refresh();
+    row.add_suffix(box);
     group.add(row);
 }
 
@@ -188,9 +247,12 @@ export default class OhNoWallpaperPrefs extends ExtensionPreferences {
             addMappedEntry(wallhavenGroup, settings, 'wallhaven-queries', monitor, 'Wallhaven query');
             addMappedEntry(wallhavenGroup, settings, 'wallhaven-atleasts', monitor, 'Wallhaven minimum resolution');
         }
-        addEntry(wallhavenGroup, settings, 'wallhaven-sorting', 'Sorting');
-        addEntry(wallhavenGroup, settings, 'wallhaven-categories', 'Categories');
-        addEntry(wallhavenGroup, settings, 'wallhaven-purity', 'Purity');
+        addCombo(wallhavenGroup, settings, 'wallhaven-sorting', 'Sorting',
+            ['random', 'date_added', 'relevance', 'views', 'favorites', 'toplist']);
+        addBitfield(wallhavenGroup, settings, 'wallhaven-categories', 'Categories',
+            ['General', 'Anime', 'People']);
+        addBitfield(wallhavenGroup, settings, 'wallhaven-purity', 'Purity',
+            ['SFW', 'Sketchy', 'NSFW'], 'NSFW results require an API key.');
         addEntry(wallhavenGroup, settings, 'wallhaven-api-key', 'API key');
         addSpin(wallhavenGroup, settings, 'wallhaven-refresh-minutes', 'Download interval', 0, 1440, 10, 'Minutes. Set to 0 to disable automatic downloads.');
         addButton(wallhavenGroup, 'Download now', 'Fetch one image for each configured Wallhaven monitor directory.', 'folder-download-symbolic', () => {
