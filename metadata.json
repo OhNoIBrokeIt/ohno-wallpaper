@@ -5,5 +5,5 @@
   "shell-version": ["50"],
   "settings-schema": "dev.ohnoibrokeit.gnome-shell.extensions.ohno-wallpaper",
   "url": "https://github.com/OhNoIBrokeIt/ohno-wallpaper",
-  "version": 5
+  "version": 6
 }

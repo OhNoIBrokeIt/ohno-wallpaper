@@ -42,6 +42,14 @@ gsettings set dev.ohnoibrokeit.gnome-shell.extensions.ohno-wallpaper wallhaven-a
 Monitor keys prefer connector names from Mutter, such as `DP-1` or `HDMI-1`.
 Numeric keys like `0` and `1` work as fallbacks.
 
+Keyboard actions operate on the monitor under the pointer:
+Super+Alt+N picks a fresh wallpaper for that monitor, Super+Alt+P walks
+back through its recent history, and Super+Alt+B bans the current image
+(never selected again; Wallhaven downloads are also deleted from disk,
+curated local files are only blocklisted). Wallhaven fetches skip
+results that are already on disk or banned, so a fetch always yields
+something new.
+
 Timed Wallhaven downloads are rate-limited across enables via the
 `wallhaven-last-fetch` timestamp: GNOME re-enables extensions on every screen
 unlock, and without the gate each unlock would trigger a download. The

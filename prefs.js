@@ -226,6 +226,35 @@ export default class OhNoWallpaperPrefs extends ExtensionPreferences {
             settings.set_int('shuffle-token', settings.get_int('shuffle-token') + 1);
         });
 
+        const actionsGroup = new Adw.PreferencesGroup({
+            title: 'Shortcuts',
+            description: 'Act on the monitor under the pointer. Change these with gsettings for now.',
+        });
+        page.add(actionsGroup);
+        for (const [title, key] of [
+            ['Next wallpaper', 'wallpaper-next'],
+            ['Previous wallpaper', 'wallpaper-previous'],
+            ['Ban current wallpaper', 'wallpaper-ban'],
+        ]) {
+            actionsGroup.add(new Adw.ActionRow({
+                title,
+                subtitle: settings.get_strv(key).join(', '),
+            }));
+        }
+
+        const bannedRow = new Adw.ActionRow({title: 'Banned images'});
+        const clearBannedButton = new Gtk.Button({label: 'Clear', valign: Gtk.Align.CENTER});
+        clearBannedButton.connect('clicked', () => settings.set_strv('banned-images', []));
+        const refreshBanned = () => {
+            const count = settings.get_strv('banned-images').length;
+            bannedRow.subtitle = count === 0 ? 'None' : `${count} banned`;
+            clearBannedButton.sensitive = count > 0;
+        };
+        settings.connect('changed::banned-images', refreshBanned);
+        refreshBanned();
+        bannedRow.add_suffix(clearBannedButton);
+        actionsGroup.add(bannedRow);
+
         const directoriesGroup = new Adw.PreferencesGroup({
             title: 'Directories',
         });

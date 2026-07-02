@@ -3,6 +3,7 @@ import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import GDesktopEnums from 'gi://GDesktopEnums';
 import Meta from 'gi://Meta';
+import Shell from 'gi://Shell';
 import Soup from 'gi://Soup?version=3.0';
 
 import {Extension as ExtensionBase} from 'resource:///org/gnome/shell/extensions/extension.js';
@@ -29,9 +30,11 @@ const REFRESH_DEBOUNCE_MS = 200;
 const CROSSFADE_MS = 700;
 // Style used for each monitor's background actor and for the session wallpaper.
 const BACKGROUND_STYLE = GDesktopEnums.BackgroundStyle.ZOOM;
-// Settings keys that only affect what Wallhaven downloads, never the rendered
-// backgrounds, so changing them must not trigger a re-render.
-const DOWNLOAD_ONLY_KEYS = new Set([
+// Settings keys whose changes never require re-rendering every monitor:
+// Wallhaven download parameters, bookkeeping the extension writes itself
+// (last-fetch, history), the ban list (the ban action swaps the affected
+// monitor directly), and keybinding accelerators.
+const NO_RENDER_KEYS = new Set([
     'wallhaven-query',
     'wallhaven-queries',
     'wallhaven-atleast',
@@ -42,7 +45,15 @@ const DOWNLOAD_ONLY_KEYS = new Set([
     'wallhaven-api-key',
     'wallhaven-keep',
     'wallhaven-last-fetch',
+    'wallpaper-history',
+    'banned-images',
+    'wallpaper-next',
+    'wallpaper-previous',
+    'wallpaper-ban',
 ]);
+// How many replaced wallpapers "previous" can walk back through, per monitor.
+const HISTORY_DEPTH = 8;
+const WALLPAPER_KEYBINDINGS = ['wallpaper-next', 'wallpaper-previous', 'wallpaper-ban'];
 const DISPLAY_CONFIG_XML = `<node>
     <interface name="org.gnome.Mutter.DisplayConfig">
         <method name="GetCurrentState">
@@ -70,6 +81,7 @@ export default class OhNoWallpaperExtension extends ExtensionBase {
         this._monitorScales = new Map();
         this._imageCache = new Map();
         this._lastSelections = new Map();
+        this._currentPaths = new Map();
         this._backgroundActors = [];
         this._obsoleteActors = new Set();
         this._refreshDeferFullscreen = false;
@@ -114,10 +126,7 @@ export default class OhNoWallpaperExtension extends ExtensionBase {
                 return;
             }
 
-            // Editing a download-only Wallhaven preference (query, purity,
-            // API key, etc.) does not change what is rendered, so skip the
-            // re-render those edits used to trigger on every keystroke.
-            if (DOWNLOAD_ONLY_KEYS.has(key))
+            if (NO_RENDER_KEYS.has(key))
                 return;
 
             // These change what a scan returns, so drop the cached listings.
@@ -127,6 +136,7 @@ export default class OhNoWallpaperExtension extends ExtensionBase {
             this._queueRefresh();
         });
 
+        this._addKeybindings();
         this._scheduleTimers();
         this._updateMonitorConnectors();
         this._fetchWallhavenIfDue();
@@ -134,6 +144,9 @@ export default class OhNoWallpaperExtension extends ExtensionBase {
 
     disable() {
         this._cancellable?.cancel();
+
+        for (const name of WALLPAPER_KEYBINDINGS)
+            Main.wm.removeKeybinding(name);
 
         for (const id of this._timeoutIds)
             GLib.source_remove(id);
@@ -160,6 +173,7 @@ export default class OhNoWallpaperExtension extends ExtensionBase {
         this._clearImageCache();
         this._imageCache = null;
         this._lastSelections = null;
+        this._currentPaths = null;
         this._settings = null;
         this._backgroundSettings = null;
         this._session = null;
@@ -214,6 +228,166 @@ export default class OhNoWallpaperExtension extends ExtensionBase {
                 }
             ));
         }
+    }
+
+    _addKeybindings() {
+        const handlers = {
+            'wallpaper-next': () => this._rotateMonitor(this._pointerMonitor())
+                .catch(error => logError(error, 'Oh No Wallpaper: next failed')),
+            'wallpaper-previous': () => this._rotateMonitor(this._pointerMonitor(), true)
+                .catch(error => logError(error, 'Oh No Wallpaper: previous failed')),
+            'wallpaper-ban': () => this._banCurrentWallpaper(this._pointerMonitor())
+                .catch(error => logError(error, 'Oh No Wallpaper: ban failed')),
+        };
+
+        for (const name of WALLPAPER_KEYBINDINGS) {
+            const action = Main.wm.addKeybinding(
+                name,
+                this._settings,
+                Meta.KeyBindingFlags.IGNORE_AUTOREPEAT,
+                Shell.ActionMode.NORMAL,
+                handlers[name]
+            );
+
+            if (action === Meta.KeyBindingAction.NONE)
+                console.warn(`Oh No Wallpaper: keybinding '${name}' was not added (accelerator already in use?)`);
+        }
+    }
+
+    _pointerMonitor() {
+        return global.display.get_current_monitor();
+    }
+
+    // Swap a single monitor: forward picks a fresh random image, backward
+    // walks that monitor's history of replaced wallpapers.
+    async _rotateMonitor(monitorIndex, backward = false) {
+        if (!this._settings?.get_boolean('enabled'))
+            return;
+
+        const monitors = Main.layoutManager.monitors;
+        if (!monitors?.[monitorIndex])
+            return;
+
+        let path = null;
+
+        if (backward) {
+            const banned = this._settings.get_strv('banned-images');
+            do
+                path = this._popHistory(monitorIndex);
+            while (path && (!GLib.file_test(path, GLib.FileTest.EXISTS) ||
+                this._isBannedName(GLib.path_get_basename(path), banned)));
+        } else {
+            path = await this._selectWallpaper(monitorIndex);
+        }
+
+        if (!path || !this._settings)
+            return;
+
+        const group = Main.layoutManager._backgroundGroup;
+        if (!group)
+            return;
+
+        if (backward) {
+            // Walking back must not push the abandoned image onto history
+            // again, or previous would bounce between two images instead of
+            // walking deeper.
+            this._currentPaths?.delete(monitorIndex);
+
+            const directory = this._directoryForMonitor(monitorIndex);
+            if (directory)
+                this._lastSelections?.set(directory, path);
+        }
+
+        this._swapMonitorBackground(monitorIndex, monitors[monitorIndex], path, group);
+    }
+
+    // Ban the wallpaper currently shown on a monitor: never pick it again,
+    // delete it if it is a Wallhaven download (never curated local files),
+    // then advance that monitor to a fresh image.
+    async _banCurrentWallpaper(monitorIndex) {
+        if (!this._settings)
+            return;
+
+        const path = this._currentPaths?.get(monitorIndex);
+        if (!path) {
+            console.log(`Oh No Wallpaper: nothing recorded on monitor ${monitorIndex} to ban`);
+            return;
+        }
+
+        const basename = GLib.path_get_basename(path);
+        const banned = new Set(this._settings.get_strv('banned-images'));
+        banned.add(basename);
+
+        // Wallhaven downloads are saved with a timestamp prefix, so also ban
+        // the stable suffix or the same image would come back on the next
+        // download.
+        const suffix = basename.replace(/^\d+-/, '');
+        if (suffix !== basename)
+            banned.add(suffix);
+
+        this._settings.set_strv('banned-images', [...banned]);
+        console.log(`Oh No Wallpaper: banned ${basename}`);
+
+        if (this._isWallhavenDownload(path)) {
+            try {
+                await Gio.File.new_for_path(path).delete_async(GLib.PRIORITY_DEFAULT, this._cancellable);
+            } catch (error) {
+                if (this._settings && !this._cancellable?.is_cancelled())
+                    logError(error, `Oh No Wallpaper failed to delete banned ${path}`);
+            }
+        }
+
+        if (this._settings)
+            await this._rotateMonitor(monitorIndex);
+    }
+
+    _isWallhavenDownload(path) {
+        const directories = [this._settings.get_string('wallhaven-directory')];
+        const mapped = this._settings.get_value('wallhaven-directories').deep_unpack();
+        directories.push(...Object.values(mapped));
+
+        return directories
+            .filter(Boolean)
+            .map(directory => this._expandPath(directory))
+            .some(directory => path.startsWith(`${directory}/`));
+    }
+
+    _isBannedName(name, banned) {
+        if (banned.includes(name))
+            return true;
+
+        return banned.some(entry => name.endsWith(`-${entry}`));
+    }
+
+    _historyKey(monitorIndex) {
+        return this._monitorConnector(monitorIndex) ?? String(monitorIndex);
+    }
+
+    _pushHistory(monitorIndex, path) {
+        if (!this._settings)
+            return;
+
+        const history = this._settings.get_value('wallpaper-history').recursiveUnpack();
+        const key = this._historyKey(monitorIndex);
+        const entries = (history[key] ?? []).filter(entry => entry !== path);
+
+        entries.push(path);
+        history[key] = entries.slice(-HISTORY_DEPTH);
+        this._settings.set_value('wallpaper-history', new GLib.Variant('a{sas}', history));
+    }
+
+    _popHistory(monitorIndex) {
+        if (!this._settings)
+            return null;
+
+        const history = this._settings.get_value('wallpaper-history').recursiveUnpack();
+        const key = this._historyKey(monitorIndex);
+        const entries = history[key] ?? [];
+        const path = entries.pop() ?? null;
+
+        history[key] = entries;
+        this._settings.set_value('wallpaper-history', new GLib.Variant('a{sas}', history));
+        return path;
     }
 
     _queueRefresh(deferFullscreen = false) {
@@ -282,10 +456,14 @@ export default class OhNoWallpaperExtension extends ExtensionBase {
             return;
         }
 
-        const previous = this._backgroundActors ?? [];
-        const created = [];
-        let primaryPath = null;
+        // Monitors can disappear between renders; drop actors that no longer
+        // have a monitor before swapping in the new set.
+        for (const actor of (this._backgroundActors ?? []).filter(item => item._ohnoMonitorIndex >= monitors.length)) {
+            this._backgroundActors.splice(this._backgroundActors.indexOf(actor), 1);
+            actor.destroy();
+        }
 
+        let applied = 0;
         for (let index = 0; index < monitors.length; index++) {
             const path = paths[index];
             if (!path) {
@@ -293,61 +471,63 @@ export default class OhNoWallpaperExtension extends ExtensionBase {
                 continue;
             }
 
-            if (index === Main.layoutManager.primaryIndex)
-                primaryPath = path;
-
-            try {
-                created.push(this._createMonitorBackground(index, monitors[index], path, group));
-            } catch (error) {
-                logError(error, `Oh No Wallpaper failed to render monitor ${index}`);
-            }
+            if (this._swapMonitorBackground(index, monitors[index], path, group))
+                applied++;
         }
 
-        if (created.length === 0) {
+        if (applied === 0)
             console.log('Oh No Wallpaper: no source images found for any monitor; backgrounds left unchanged (check directory settings)');
-            return;
+    }
+
+    // Crossfade one monitor to `path`, retiring only that monitor's previous
+    // actor(s) once the fade completes (tracked in _obsoleteActors so disable
+    // can clean up an in-flight fade). Also records the replaced image in
+    // history and keeps the session wallpaper (overview, lock screen) pointed
+    // at the primary monitor's image.
+    _swapMonitorBackground(index, monitor, path, group) {
+        let actor;
+        try {
+            actor = this._createMonitorBackground(index, monitor, path, group);
+        } catch (error) {
+            logError(error, `Oh No Wallpaper failed to render monitor ${index}`);
+            return false;
         }
 
-        // New actors start transparent, stacked above the old ones. Fade them
-        // in, then retire the old layer once this swap's crossfade completes.
-        // Each render retires only its own `previous` set (tracked in
-        // _obsoleteActors so disable can also clean up an in-flight fade), which
-        // keeps rapid re-renders from destroying each other's actors early.
-        this._backgroundActors = created;
-        const toRetire = previous;
-        for (const actor of toRetire)
-            this._obsoleteActors.add(actor);
+        const previousActors = (this._backgroundActors ?? []).filter(item => item._ohnoMonitorIndex === index);
+        this._backgroundActors = (this._backgroundActors ?? []).filter(item => item._ohnoMonitorIndex !== index);
+        this._backgroundActors.push(actor);
+
+        for (const previous of previousActors)
+            this._obsoleteActors.add(previous);
 
         const retire = () => {
-            for (const actor of toRetire) {
-                if (this._obsoleteActors?.delete(actor))
-                    actor.destroy();
+            for (const previous of previousActors) {
+                if (this._obsoleteActors?.delete(previous))
+                    previous.destroy();
             }
         };
 
-        if (typeof created[0].ease !== 'function') {
-            for (const actor of created)
-                actor.opacity = 255;
+        if (typeof actor.ease !== 'function') {
+            actor.opacity = 255;
             retire();
         } else {
-            let remaining = created.length;
-            for (const actor of created) {
-                actor.ease({
-                    opacity: 255,
-                    duration: CROSSFADE_MS,
-                    mode: Clutter.AnimationMode.EASE_OUT_QUAD,
-                    onComplete: () => {
-                        if (--remaining === 0)
-                            retire();
-                    },
-                });
-            }
+            actor.ease({
+                opacity: 255,
+                duration: CROSSFADE_MS,
+                mode: Clutter.AnimationMode.EASE_OUT_QUAD,
+                onComplete: retire,
+            });
         }
 
-        // Keep the session wallpaper (overview, lock screen, any monitor we did
-        // not cover) pointed at a real image instead of leaving a stale value.
-        if (primaryPath)
-            this._applyPrimaryBackground(primaryPath);
+        const replaced = this._currentPaths?.get(index);
+        if (replaced && replaced !== path)
+            this._pushHistory(index, replaced);
+        this._currentPaths?.set(index, path);
+
+        if (index === Main.layoutManager.primaryIndex)
+            this._applyPrimaryBackground(path);
+
+        return true;
     }
 
     _createMonitorBackground(index, monitor, path, group) {
@@ -360,7 +540,8 @@ export default class OhNoWallpaperExtension extends ExtensionBase {
             request_mode: Clutter.RequestMode.CONTENT_SIZE,
         });
         actor.content.set({background});
-        actor.opacity = 0; // faded in by _render's crossfade
+        actor.opacity = 0; // faded in by _swapMonitorBackground's crossfade
+        actor._ohnoMonitorIndex = index;
 
         group.add_child(actor);
         actor.set_position(monitor.x, monitor.y);
@@ -434,10 +615,21 @@ export default class OhNoWallpaperExtension extends ExtensionBase {
             return null;
         }
 
+        // Never pick banned images; if literally everything in the directory
+        // is banned, ignore the ban list rather than render nothing.
+        const banned = this._settings.get_strv('banned-images');
+        let candidates = banned.length > 0
+            ? images.filter(image => !this._isBannedName(GLib.path_get_basename(image), banned))
+            : images;
+        if (candidates.length === 0)
+            candidates = images;
+
         // Avoid handing out the image already showing — or just picked for a
         // sibling monitor sharing this directory — when alternatives exist.
         const last = this._lastSelections?.get(directory);
-        const candidates = images.length > 1 ? images.filter(image => image !== last) : images;
+        if (candidates.length > 1)
+            candidates = candidates.filter(image => image !== last);
+
         const pick = candidates[Math.floor(Math.random() * candidates.length)];
 
         this._lastSelections?.set(directory, pick);
@@ -926,11 +1118,12 @@ export default class OhNoWallpaperExtension extends ExtensionBase {
                             return;
                         }
 
-                        const item = items[Math.floor(Math.random() * items.length)];
-                        if (item?.path)
-                            this._downloadWallhavenImage(item.path, job.directory, finish);
-                        else
-                            finish();
+                        this._pickFreshWallhavenItem(items, job.directory).then(item => {
+                            if (item?.path)
+                                this._downloadWallhavenImage(item.path, job.directory, finish);
+                            else
+                                finish();
+                        });
                     } catch (error) {
                         if (this._settings && !this._cancellable?.is_cancelled())
                             logError(error, 'Oh No Wallpaper failed to query Wallhaven');
@@ -942,6 +1135,63 @@ export default class OhNoWallpaperExtension extends ExtensionBase {
             logError(error, 'Oh No Wallpaper failed to query Wallhaven');
             finish();
         }
+    }
+
+    // Choose a search result that is not already on disk and not banned, so
+    // a fetch yields something new instead of a timestamped duplicate.
+    // Never rejects.
+    async _pickFreshWallhavenItem(items, directory) {
+        const existing = await this._existingDownloadNames(directory);
+        const banned = this._settings?.get_strv('banned-images') ?? [];
+        const shuffled = [...items].sort(() => Math.random() - 0.5);
+
+        for (const item of shuffled) {
+            const basename = item?.path?.split('/').pop();
+            if (!basename)
+                continue;
+
+            if (this._isBannedName(basename, banned))
+                continue;
+
+            if (existing.has(basename) || [...existing].some(name => name.endsWith(`-${basename}`)))
+                continue;
+
+            return item;
+        }
+
+        console.log(`Oh No Wallpaper: all ${items.length} Wallhaven results for ${directory} are already downloaded or banned`);
+        return null;
+    }
+
+    // Never rejects; a missing directory just means nothing to dedupe against.
+    async _existingDownloadNames(directory) {
+        const names = new Set();
+
+        try {
+            const enumerator = await Gio.File.new_for_path(directory).enumerate_children_async(
+                'standard::name',
+                Gio.FileQueryInfoFlags.NONE,
+                GLib.PRIORITY_DEFAULT,
+                this._cancellable
+            );
+
+            try {
+                while (true) {
+                    const infos = await enumerator.next_files_async(100, GLib.PRIORITY_DEFAULT, this._cancellable);
+                    if (infos.length === 0)
+                        break;
+
+                    for (const info of infos)
+                        names.add(info.get_name());
+                }
+            } finally {
+                enumerator.close_async(GLib.PRIORITY_DEFAULT, null).catch(() => {});
+            }
+        } catch (_error) {
+            // Missing/unreadable directory: nothing to deduplicate against.
+        }
+
+        return names;
     }
 
     _downloadWallhavenImage(url, directory, finish) {

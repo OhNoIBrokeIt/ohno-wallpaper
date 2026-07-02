@@ -109,6 +109,28 @@
       <summary>Wallhaven fetch token</summary>
       <description>Incremented by the preferences UI to request an immediate Wallhaven download.</description>
     </key>
+    <key name="banned-images" type="as">
+      <default>[]</default>
+      <summary>Banned wallpaper file names</summary>
+      <description>Base names of images that must never be selected again. Entries also match timestamp-prefixed Wallhaven re-downloads of the same file.</description>
+    </key>
+    <key name="wallpaper-history" type="a{sas}">
+      <default>{}</default>
+      <summary>Per-monitor wallpaper history</summary>
+      <description>Recently replaced wallpapers per monitor, newest last. Managed by the extension for the previous-wallpaper action.</description>
+    </key>
+    <key name="wallpaper-next" type="as">
+      <default>['&lt;Super&gt;&lt;Alt&gt;n']</default>
+      <summary>Next wallpaper on the monitor under the pointer</summary>
+    </key>
+    <key name="wallpaper-previous" type="as">
+      <default>['&lt;Super&gt;&lt;Alt&gt;p']</default>
+      <summary>Previous wallpaper on the monitor under the pointer</summary>
+    </key>
+    <key name="wallpaper-ban" type="as">
+      <default>['&lt;Super&gt;&lt;Alt&gt;b']</default>
+      <summary>Ban the wallpaper on the monitor under the pointer</summary>
+    </key>
     <key name="wallhaven-last-fetch" type="x">
       <default>0</default>
       <summary>Last Wallhaven fetch time</summary>
