@@ -32,8 +32,8 @@ const CROSSFADE_MS = 700;
 const BACKGROUND_STYLE = GDesktopEnums.BackgroundStyle.ZOOM;
 // Settings keys whose changes never require re-rendering every monitor:
 // Wallhaven download parameters, bookkeeping the extension writes itself
-// (last-fetch, history), the ban list (the ban action swaps the affected
-// monitor directly), and keybinding accelerators.
+// (last-fetch, history, current wallpapers), the ban list (the ban action
+// swaps the affected monitor directly), and keybinding accelerators.
 const NO_RENDER_KEYS = new Set([
     'wallhaven-query',
     'wallhaven-queries',
@@ -46,6 +46,7 @@ const NO_RENDER_KEYS = new Set([
     'wallhaven-keep',
     'wallhaven-last-fetch',
     'wallpaper-history',
+    'current-wallpapers',
     'banned-images',
     'wallpaper-next',
     'wallpaper-previous',
@@ -87,16 +88,40 @@ export default class OhNoWallpaperExtension extends ExtensionBase {
         this._refreshDeferFullscreen = false;
         this._fullscreenDeferredRefresh = false;
         this._monitorStateKey = null;
-        this._displayConfigProxy = new DisplayConfigProxy(
+        this._displayConfigProxy = null;
+        this._displayConfigSignalId = 0;
+        this._wallhavenDownloadInProgress = false;
+        this._refreshRotate = false;
+        this._fullscreenDeferredRotate = false;
+
+        // The proxy must be initialized asynchronously: DisplayConfig is served
+        // by this very gnome-shell process, so a synchronous init can never be
+        // answered while the main thread waits on it — the shell freezes until
+        // the 25s D-Bus timeout, at login and at every unlock.
+        const cancellable = this._cancellable;
+        new DisplayConfigProxy(
             Gio.DBus.session,
             'org.gnome.Mutter.DisplayConfig',
-            '/org/gnome/Mutter/DisplayConfig'
-        );
-        this._wallhavenDownloadInProgress = false;
+            '/org/gnome/Mutter/DisplayConfig',
+            (proxy, error) => {
+                if (!this._settings || cancellable.is_cancelled())
+                    return; // disabled before the proxy came up
 
-        this._displayConfigSignalId = this._displayConfigProxy.connectSignal('MonitorsChanged', () => {
-            this._updateMonitorConnectors();
-        });
+                if (error) {
+                    // No connector names then; render with index-keyed settings.
+                    logError(error, 'Oh No Wallpaper failed to reach DisplayConfig');
+                    this._queueRefresh();
+                    return;
+                }
+
+                this._displayConfigProxy = proxy;
+                this._displayConfigSignalId = proxy.connectSignal('MonitorsChanged', () => {
+                    this._updateMonitorConnectors();
+                });
+                this._updateMonitorConnectors();
+            },
+            cancellable
+        );
         this._connect(Main.layoutManager, 'monitors-changed', () => {
             this._updateMonitorConnectors();
         });
@@ -138,7 +163,8 @@ export default class OhNoWallpaperExtension extends ExtensionBase {
 
         this._addKeybindings();
         this._scheduleTimers();
-        this._updateMonitorConnectors();
+        // The first render is queued by the DisplayConfig callback above, so
+        // it runs with connector names already known.
         this._fetchWallhavenIfDue();
     }
 
@@ -156,6 +182,7 @@ export default class OhNoWallpaperExtension extends ExtensionBase {
             this._refreshTimeoutId = 0;
         }
         this._refreshQueued = false;
+        this._refreshRotate = false;
 
         for (const [object, id] of this._signals)
             object.disconnect(id);
@@ -187,6 +214,7 @@ export default class OhNoWallpaperExtension extends ExtensionBase {
         this._monitorStateKey = null;
         this._refreshDeferFullscreen = false;
         this._fullscreenDeferredRefresh = false;
+        this._fullscreenDeferredRotate = false;
     }
 
     _connect(object, signal, callback) {
@@ -208,7 +236,7 @@ export default class OhNoWallpaperExtension extends ExtensionBase {
                     if (!this._settings)
                         return GLib.SOURCE_REMOVE;
 
-                    this._queueRefresh(true);
+                    this._queueRefresh(true, true);
                     return GLib.SOURCE_CONTINUE;
                 }
             ));
@@ -376,6 +404,24 @@ export default class OhNoWallpaperExtension extends ExtensionBase {
         this._settings.set_value('wallpaper-history', new GLib.Variant('a{sas}', history));
     }
 
+    _savedWallpaper(monitorIndex) {
+        const current = this._settings.get_value('current-wallpapers').deep_unpack();
+        return current[this._historyKey(monitorIndex)] ?? null;
+    }
+
+    _saveCurrentWallpaper(monitorIndex, path) {
+        if (!this._settings)
+            return;
+
+        const current = this._settings.get_value('current-wallpapers').deep_unpack();
+        const key = this._historyKey(monitorIndex);
+        if (current[key] === path)
+            return;
+
+        current[key] = path;
+        this._settings.set_value('current-wallpapers', new GLib.Variant('a{ss}', current));
+    }
+
     _popHistory(monitorIndex) {
         if (!this._settings)
             return null;
@@ -390,14 +436,16 @@ export default class OhNoWallpaperExtension extends ExtensionBase {
         return path;
     }
 
-    _queueRefresh(deferFullscreen = false) {
+    _queueRefresh(deferFullscreen = false, rotate = false) {
         if (this._refreshQueued) {
             this._refreshDeferFullscreen = this._refreshDeferFullscreen && deferFullscreen;
+            this._refreshRotate = this._refreshRotate || rotate;
             return;
         }
 
         this._refreshQueued = true;
         this._refreshDeferFullscreen = deferFullscreen;
+        this._refreshRotate = rotate;
         this._refreshTimeoutId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, REFRESH_DEBOUNCE_MS, () => {
             this._refreshTimeoutId = 0;
             this._refreshQueued = false;
@@ -405,8 +453,10 @@ export default class OhNoWallpaperExtension extends ExtensionBase {
                 return GLib.SOURCE_REMOVE;
 
             const shouldDeferFullscreen = this._refreshDeferFullscreen;
+            const shouldRotate = this._refreshRotate;
             this._refreshDeferFullscreen = false;
-            this._render(shouldDeferFullscreen).catch(error => {
+            this._refreshRotate = false;
+            this._render(shouldDeferFullscreen, shouldRotate).catch(error => {
                 if (this._settings)
                     logError(error, 'Oh No Wallpaper render failed');
             });
@@ -414,7 +464,7 @@ export default class OhNoWallpaperExtension extends ExtensionBase {
         });
     }
 
-    async _render(deferFullscreen = false) {
+    async _render(deferFullscreen = false, rotate = false) {
         if (!this._settings || !this._settings.get_boolean('enabled')) {
             this._clearBackgroundActors();
             return;
@@ -426,12 +476,13 @@ export default class OhNoWallpaperExtension extends ExtensionBase {
 
         if (deferFullscreen && this._hasFullscreenMonitor(monitors.length)) {
             this._fullscreenDeferredRefresh = true;
+            this._fullscreenDeferredRotate = this._fullscreenDeferredRotate || rotate;
             return;
         }
 
         let paths;
         try {
-            paths = await Promise.all(monitors.map((_monitor, index) => this._selectWallpaper(index)));
+            paths = await Promise.all(monitors.map((_monitor, index) => this._selectWallpaper(index, !rotate)));
         } catch (error) {
             if (this._settings && !this._cancellable?.is_cancelled())
                 logError(error, 'Oh No Wallpaper failed to pick wallpapers');
@@ -446,7 +497,7 @@ export default class OhNoWallpaperExtension extends ExtensionBase {
             return;
 
         if (Main.layoutManager.monitors !== monitors) {
-            this._queueRefresh();
+            this._queueRefresh(false, rotate);
             return;
         }
 
@@ -523,6 +574,7 @@ export default class OhNoWallpaperExtension extends ExtensionBase {
         if (replaced && replaced !== path)
             this._pushHistory(index, replaced);
         this._currentPaths?.set(index, path);
+        this._saveCurrentWallpaper(index, path);
 
         if (index === Main.layoutManager.primaryIndex)
             this._applyPrimaryBackground(path);
@@ -588,7 +640,9 @@ export default class OhNoWallpaperExtension extends ExtensionBase {
             return;
 
         this._fullscreenDeferredRefresh = false;
-        this._queueRefresh();
+        const rotate = this._fullscreenDeferredRotate;
+        this._fullscreenDeferredRotate = false;
+        this._queueRefresh(false, rotate);
     }
 
     _hasFullscreenMonitor(monitorCount) {
@@ -604,7 +658,7 @@ export default class OhNoWallpaperExtension extends ExtensionBase {
         return false;
     }
 
-    async _selectWallpaper(monitorIndex) {
+    async _selectWallpaper(monitorIndex, restoreCurrent = false) {
         const directory = this._directoryForMonitor(monitorIndex);
         if (!directory)
             return null;
@@ -618,6 +672,20 @@ export default class OhNoWallpaperExtension extends ExtensionBase {
         // Never pick banned images; if literally everything in the directory
         // is banned, ignore the ban list rather than render nothing.
         const banned = this._settings.get_strv('banned-images');
+
+        // Re-applying the recorded wallpaper (login/unlock re-enable, monitor
+        // or settings changes) keeps the desktop stable — and, because the
+        // session picture-uri then never changes, spares every downstream
+        // wallpaper watcher a spurious retheme. A fresh image is only picked
+        // when rotation is requested or the recorded one is gone or banned.
+        if (restoreCurrent) {
+            const saved = this._savedWallpaper(monitorIndex);
+            if (saved && images.includes(saved) &&
+                !this._isBannedName(GLib.path_get_basename(saved), banned)) {
+                this._lastSelections?.set(directory, saved);
+                return saved;
+            }
+        }
         let candidates = banned.length > 0
             ? images.filter(image => !this._isBannedName(GLib.path_get_basename(image), banned))
             : images;
@@ -1025,7 +1093,7 @@ export default class OhNoWallpaperExtension extends ExtensionBase {
 
             this._wallhavenDownloadInProgress = false;
             if (this._settings && !this._cancellable?.is_cancelled())
-                this._queueRefresh(deferRefresh);
+                this._queueRefresh(deferRefresh, true);
         };
 
         this._wallhavenDownloadInProgress = true;

@@ -119,6 +119,11 @@
       <summary>Per-monitor wallpaper history</summary>
       <description>Recently replaced wallpapers per monitor, newest last. Managed by the extension for the previous-wallpaper action.</description>
     </key>
+    <key name="current-wallpapers" type="a{ss}">
+      <default>{}</default>
+      <summary>Current wallpaper per monitor</summary>
+      <description>Connector (or monitor index) to absolute image path, written by the extension and re-applied on enable so login and unlock keep the image already showing instead of rotating.</description>
+    </key>
     <key name="wallpaper-next" type="as">
       <default>['&lt;Super&gt;&lt;Alt&gt;n']</default>
       <summary>Next wallpaper on the monitor under the pointer</summary>
