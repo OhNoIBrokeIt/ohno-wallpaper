@@ -222,7 +222,7 @@ export default class OhNoWallpaperPrefs extends ExtensionPreferences {
         addSwitch(behaviorGroup, settings, 'enabled', 'Manage wallpaper');
         addSwitch(behaviorGroup, settings, 'recursive', 'Scan directories recursively');
         addSpin(behaviorGroup, settings, 'refresh-minutes', 'Refresh interval', 0, 1440, 5, 'Minutes. Set to 0 to disable automatic refresh.');
-        addButton(behaviorGroup, 'Shuffle now', 'Generate a new spanned wallpaper from the configured directories.', 'view-refresh-symbolic', () => {
+        addButton(behaviorGroup, 'Shuffle now', 'Choose a new wallpaper for each configured monitor.', 'view-refresh-symbolic', () => {
             settings.set_int('shuffle-token', settings.get_int('shuffle-token') + 1);
         });
 
@@ -284,6 +284,7 @@ export default class OhNoWallpaperPrefs extends ExtensionPreferences {
             ['SFW', 'Sketchy', 'NSFW'], 'NSFW results require an API key.');
         addEntry(wallhavenGroup, settings, 'wallhaven-api-key', 'API key');
         addSpin(wallhavenGroup, settings, 'wallhaven-refresh-minutes', 'Download interval', 0, 1440, 10, 'Minutes. Set to 0 to disable automatic downloads.');
+        addSpin(wallhavenGroup, settings, 'wallhaven-keep', 'Downloads to keep', 0, 10000, 10, 'Per directory. Set to 0 to keep every downloaded image.');
         addButton(wallhavenGroup, 'Download now', 'Fetch one image for each configured Wallhaven monitor directory.', 'folder-download-symbolic', () => {
             settings.set_int('wallhaven-fetch-token', settings.get_int('wallhaven-fetch-token') + 1);
         });

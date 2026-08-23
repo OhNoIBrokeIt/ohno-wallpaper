@@ -102,7 +102,7 @@
       <default>50</default>
       <range min="0" max="10000"/>
       <summary>Maximum Wallhaven downloads to keep</summary>
-      <description>Newest downloaded images to retain per Wallhaven directory; older ones are pruned after each download so the directory cannot grow forever. Zero keeps everything.</description>
+      <description>Newest downloaded images to retain per Wallhaven directory; older ones are pruned after each download batch so the directory cannot grow forever. Zero keeps everything.</description>
     </key>
     <key name="wallhaven-fetch-token" type="i">
       <default>0</default>

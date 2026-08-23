@@ -53,4 +53,15 @@ something new.
 Timed Wallhaven downloads are rate-limited across enables via the
 `wallhaven-last-fetch` timestamp: GNOME re-enables extensions on every screen
 unlock, and without the gate each unlock would trigger a download. The
-"Download now" button bypasses the gate.
+"Download now" button bypasses the gate. Downloads stream to a temporary file
+and are atomically renamed only after a successful image response; the
+`wallhaven-keep` preference bounds retained images per destination directory.
+
+## Development
+
+Run the pure async/HTTP tests and the isolated GNOME Shell 50 integration
+suite (it never touches the live session):
+
+```bash
+make test
+```
