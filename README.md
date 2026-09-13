@@ -28,6 +28,11 @@ gsettings set dev.ohnoibrokeit.gnome-shell.extensions.ohno-wallpaper monitor-dir
 gsettings set dev.ohnoibrokeit.gnome-shell.extensions.ohno-wallpaper refresh-minutes 30
 ```
 
+The next rotation deadline is persisted, so locking the screen or restarting
+GNOME Shell does not restart the interval. If the deadline passes while the
+extension is disabled, it rotates once after the session resumes (or after a
+fullscreen window exits) and starts the next interval from there.
+
 Wallhaven can be enabled as a per-monitor feeder. `wallhaven-directory`,
 `wallhaven-query`, and `wallhaven-atleast` are defaults. The map settings
 override those defaults for specific monitor connectors:
@@ -44,9 +49,9 @@ Numeric keys like `0` and `1` work as fallbacks.
 
 Keyboard actions operate on the monitor under the pointer:
 Super+Alt+N picks a fresh wallpaper for that monitor, Super+Alt+P walks
-back through its recent history, and Super+Alt+B bans the current image
-(never selected again; Wallhaven downloads are also deleted from disk,
-curated local files are only blocklisted). Wallhaven fetches skip
+back through its recent history, and Super+Alt+B excludes the current image
+from rotation. Exclusion preserves every file, including owned downloads.
+Restore individual images from the Shortcuts page. Wallhaven fetches skip
 results that are already on disk or banned, so a fetch always yields
 something new.
 
@@ -55,7 +60,10 @@ Timed Wallhaven downloads are rate-limited across enables via the
 unlock, and without the gate each unlock would trigger a download. The
 "Download now" button bypasses the gate. Downloads stream to a temporary file
 and are atomically renamed only after a successful image response; the
-`wallhaven-keep` preference bounds retained images per destination directory.
+`wallhaven-keep` preference bounds extension-managed images per destination
+directory without pruning curated files. Legacy timestamp-only downloads are
+still available for rotation and deduplication, but are not automatically
+deleted because their filenames do not provide strong ownership provenance.
 
 ## Development
 
@@ -65,3 +73,53 @@ suite (it never touches the live session):
 ```bash
 make test
 ```
+
+## Native desktop preferences
+
+Open Oh No Wallpaper preferences for Wallpapers, Displays, Rotation,
+Wallhaven, and Shortcuts. A gallery lists up to 120 local images, initially
+showing 24, with two thumbnail decoders in the preferences process. Choose
+a display by connector, select an image, and Apply selected. Folder pickers
+support both defaults and display overrides. Unreadable images cannot be
+selected. Display unplugging refreshes targets and cancels stale previews.
+
+Oh No Bar hosts these same pages in its Oh No Desktop window when both
+extensions are installed. The engines remain independently installable.
+The primary display remains the source of Bar's wallpaper palette.
+
+Wallpaper commands wait during fullscreen, Wallpaper's manual pause, or
+Bar's Performance Mode. The latest queued command per display wins. Recent
+activity, action errors, next rotation time, and download results update on
+events; the preferences window does not poll. Download retention is a
+separate, explicit policy that may delete older owned downloads; exclusion
+never deletes a file. API keys are masked with an explicit reveal control
+and remain stored in the existing local GSettings setting.
+
+After installing this update, log out and back in to load the new Shell
+engine. Preferences disables direct actions until the engine advertises the
+matching API. Existing settings and wallpapers are preserved.
+
+### Preferences API v1
+
+`wallpaperPreferences.js` exports `PREFERENCES_API_VERSION = 1` and
+`addWallpaperPages(host, settings)`. The host supplies its window, page
+navigation, managed settings signals, cancellation, and cleanup callbacks.
+No cross-extension actor or private runtime access is used.
+
+The engine publishes `ui-api-version`, `primary-monitor`,
+`effective-pause-reason`, `ui-status`, `download-status`, and a bounded
+`activity-log`. `ui-request` carries JSON with a unique `id`, an `action`,
+and a stable `monitor` connector for display actions. Supported actions:
+`apply` (absolute local image `path`), `next`, `previous`, `exclude`,
+`restore` (excluded basename `name`), `shuffle`, and `download`.
+Status states are queued, working, done, and failed. Downloads publish their
+completion separately. The engine validates requests and rechecks the
+connector and latest-request guard after asynchronous work.
+
+`make test` includes native GTK preferences and gallery checks in addition
+to pure behavior and isolated Shell integration tests.
+
+Display cards show each connector's saved wallpaper and use Mutter's logical
+coordinates, rotation, and fractional scale. The map preserves offsets and
+shared edges, centers the complete arrangement, and refreshes on display or
+wallpaper changes. Thumbnail loads are cancelled on replacement and close.

@@ -10,9 +10,14 @@ import {Extension as ExtensionBase} from 'resource:///org/gnome/shell/extensions
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
 import {LatestWinsRunner, SingleFlightMap} from './asyncCoordinator.js';
+import {planRotation} from './rotationSchedule.js';
+import {WallpaperActions} from './wallpaperActions.js';
 import {
+    createManagedDownloadBasename,
     isImageContentType,
+    isManagedDownloadBasename,
     isSuccessfulHttpStatus,
+    originalDownloadBasename,
     safeDownloadBasename,
     shuffledCopy,
     stableDownloadedNames,
@@ -50,6 +55,9 @@ const BACKGROUND_STYLE = GDesktopEnums.BackgroundStyle.ZOOM;
 // (last-fetch, history, current wallpapers), the ban list (the ban action
 // swaps the affected monitor directly), and keybinding accelerators.
 const NO_RENDER_KEYS = new Set([
+    'ui-api-version', 'primary-monitor',
+    'ui-request', 'ui-status', 'download-status', 'activity-log',
+    'pause-updates', 'effective-pause-reason',
     'wallhaven-query',
     'wallhaven-queries',
     'wallhaven-atleast',
@@ -60,6 +68,7 @@ const NO_RENDER_KEYS = new Set([
     'wallhaven-api-key',
     'wallhaven-keep',
     'wallhaven-last-fetch',
+    'next-rotation-at',
     'wallpaper-history',
     'current-wallpapers',
     'banned-images',
@@ -83,20 +92,28 @@ const DISPLAY_CONFIG_XML = `<node>
 </node>`;
 const DisplayConfigProxy = Gio.DBusProxy.makeProxyWrapper(DISPLAY_CONFIG_XML);
 
+function isCancellationError(error) {
+    return error.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED) ||
+        /cancel/i.test(String(error.message));
+}
+
 export default class OhNoWallpaperExtension extends ExtensionBase {
     enable() {
+        this._enableToken = Object.freeze({});
         this._settings = this.getSettings();
         this._backgroundSettings = new Gio.Settings({schema_id: BACKGROUND_SCHEMA});
         this._session = new Soup.Session();
         this._cancellable = new Gio.Cancellable();
         this._signals = [];
-        this._timeoutIds = [];
+        this._rotationTimeoutId = 0;
+        this._wallhavenTimeoutId = 0;
         this._refreshQueued = false;
         this._refreshTimeoutId = 0;
         this._monitorConnectors = new Map();
         this._monitorScales = new Map();
         this._imageCache = new Map();
-        this._imageCacheGeneration = 0;
+        this._imageConfigEpoch = 0;
+        this._imageRootStates = new Map();
         this._imageLoads = new SingleFlightMap();
         this._lastSelections = new Map();
         this._currentPaths = new Map();
@@ -108,11 +125,22 @@ export default class OhNoWallpaperExtension extends ExtensionBase {
         this._displayConfigProxy = null;
         this._displayConfigSignalId = 0;
         this._wallhavenDownloadInProgress = false;
-        this._downloadNameLoads = new SingleFlightMap();
-        this._wallhavenReservations = new Map();
+        this._wallhavenCycle = null;
+        this._downloadDeferred = false;
         this._refreshRotate = false;
         this._fullscreenDeferredRotate = false;
+        this._activeRender = null;
+        this._pauseEpoch = 0;
+        this._lastPauseReason = '';
         this._rotationRunners = new Map();
+        this._uiActions = new WallpaperActions({
+            execute: (request, context) => this._executeUiAction(request, context),
+            publish: status => this._publishUiStatus(status),
+        });
+        this._barSettings = this._optionalBarSettings();
+        if (this._barSettings)
+            this._connect(this._barSettings, 'changed::performance-mode', () => this._updateUiPause());
+
         this._renderRunner = new LatestWinsRunner(
             ({deferFullscreen, rotate}, context) =>
                 this._render(deferFullscreen, rotate, context),
@@ -155,6 +183,7 @@ export default class OhNoWallpaperExtension extends ExtensionBase {
                     this._updateMonitorConnectors();
                 });
                 this._updateMonitorConnectors();
+
             },
             cancellable
         );
@@ -162,12 +191,20 @@ export default class OhNoWallpaperExtension extends ExtensionBase {
             this._updateMonitorConnectors();
         });
         this._connect(global.display, 'in-fullscreen-changed', () => {
+            this._updateUiPause();
             this._refreshAfterFullscreen();
         });
         this._connect(this._settings, 'changed', (_settings, key) => {
             if (!this._settings)
                 return;
 
+            if (key === 'ui-request') { this._consumeUiRequest(); return; }
+            if (key === 'pause-updates') { this._updateUiPause(); return; }
+            if (WALLPAPER_KEYBINDINGS.includes(key)) {
+                for (const name of WALLPAPER_KEYBINDINGS) Main.wm.removeKeybinding(name);
+                this._addKeybindings();
+                return;
+            }
             if (key === 'wallhaven-fetch-token') {
                 this._fetchWallhaven(false);
                 return;
@@ -178,12 +215,29 @@ export default class OhNoWallpaperExtension extends ExtensionBase {
                 // after the download timer first fires (default: two hours).
                 if (this._settings.get_boolean('wallhaven-enabled'))
                     this._fetchWallhaven(false);
+                else {
+                    this._downloadDeferred = false;
+                    this._wallhavenCycle?.cancellable.cancel();
+                }
+                this._scheduleWallhavenTimer();
                 this._queueRefresh();
                 return;
             }
 
-            if (key === 'refresh-minutes' || key === 'wallhaven-refresh-minutes') {
-                this._scheduleTimers();
+            if (key === 'refresh-minutes') {
+                this._scheduleRotationTimer(true);
+                return;
+            }
+
+            if (key === 'wallhaven-refresh-minutes') {
+                this._scheduleWallhavenTimer();
+                return;
+            }
+
+            if (key === 'enabled') {
+                this._updateUiPause();
+                this._scheduleRotationTimer(this._settings.get_boolean('enabled'));
+                this._queueRefresh();
                 return;
             }
 
@@ -194,9 +248,15 @@ export default class OhNoWallpaperExtension extends ExtensionBase {
             if (key === 'recursive' || key === 'image-extensions')
                 this._clearImageCache();
 
+            if (key === 'default-directory' ||
+                key === 'monitor-directories' ||
+                key === 'wallhaven-directories')
+                this._reconcileActiveImageRoots();
+
             this._queueRefresh();
         });
 
+        this._updateUiPause();
         this._addKeybindings();
         this._scheduleTimers();
         // The first render is queued by the DisplayConfig callback above, so
@@ -205,6 +265,13 @@ export default class OhNoWallpaperExtension extends ExtensionBase {
     }
 
     disable() {
+        this._enableToken = null;
+        this._downloadDeferred = false;
+        this._wallhavenCycle?.cancellable.cancel();
+        this._settings?.set_int('ui-api-version', 0);
+        this._uiActions?.destroy();
+        this._uiActions = null;
+        this._barSettings = null;
         this._cancellable?.cancel();
         this._renderRunner?.cancel();
         this._cancelRotationRunners();
@@ -212,8 +279,8 @@ export default class OhNoWallpaperExtension extends ExtensionBase {
         for (const name of WALLPAPER_KEYBINDINGS)
             Main.wm.removeKeybinding(name);
 
-        for (const id of this._timeoutIds)
-            GLib.source_remove(id);
+        this._clearTimer('_rotationTimeoutId');
+        this._clearTimer('_wallhavenTimeoutId');
 
         if (this._refreshTimeoutId) {
             GLib.source_remove(this._refreshTimeoutId);
@@ -225,19 +292,16 @@ export default class OhNoWallpaperExtension extends ExtensionBase {
         for (const [object, id] of this._signals)
             object.disconnect(id);
 
-        this._timeoutIds = [];
         this._signals = [];
         this._clearBackgroundActors();
         this._backgroundActors = null;
         this._obsoleteActors = null;
         this._clearImageCache();
         this._imageCache = null;
+        this._imageRootStates = null;
         this._imageLoads?.clear();
         this._imageLoads = null;
-        this._downloadNameLoads?.clear();
-        this._downloadNameLoads = null;
-        this._wallhavenReservations?.clear();
-        this._wallhavenReservations = null;
+        this._wallhavenCycle = null;
         this._lastSelections = null;
         this._currentPaths = null;
         this._settings = null;
@@ -258,55 +322,246 @@ export default class OhNoWallpaperExtension extends ExtensionBase {
         this._rotationRunners = null;
     }
 
+    _optionalBarSettings() {
+        try {
+            const defaultSource = Gio.SettingsSchemaSource.get_default();
+            const installed = defaultSource?.lookup(
+                'org.gnome.shell.extensions.ohno-bar', true);
+            if (installed)
+                return new Gio.Settings({settings_schema: installed});
+            const path = GLib.build_filenamev([GLib.get_user_data_dir(), 'gnome-shell',
+                'extensions', 'ohno-bar@ohnoibrokeit.dev', 'schemas']);
+            if (!Gio.File.new_for_path(`${path}/gschemas.compiled`).query_exists(null)) return null;
+            const source = Gio.SettingsSchemaSource.new_from_directory(path, defaultSource, false);
+            const schema = source.lookup('org.gnome.shell.extensions.ohno-bar', false);
+            return schema ? new Gio.Settings({settings_schema: schema}) : null;
+        } catch { return null; }
+    }
+
+    _pauseReason() {
+        if (!this._settings) return 'Session inactive';
+        if (!this._settings.get_boolean('enabled')) return 'Wallpaper management is off';
+        if (this._settings.get_boolean('pause-updates') || this._barSettings?.get_boolean('performance-mode'))
+            return 'Manual performance pause';
+        return this._hasFullscreenMonitor(Main.layoutManager.monitors?.length ?? 0) ? 'Fullscreen app active' : '';
+    }
+
+    _updateUiPause() {
+        if (!this._settings) return;
+        const reason = this._pauseReason();
+        if (reason && !this._lastPauseReason)
+            this._pauseEpoch++;
+        this._lastPauseReason = reason;
+        this._settings.set_string('effective-pause-reason', reason);
+        if (reason) {
+            this._fullscreenDeferredRefresh = true;
+            this._fullscreenDeferredRotate ||= this._activeRender?.rotate ?? false;
+            this._settleBackgroundTransitions();
+            this._renderRunner?.invalidate();
+            for (const runner of this._rotationRunners?.values() ?? []) runner.invalidate();
+            this._cancelImageScans();
+            if (this._wallhavenCycle) {
+                if (this._settings.get_boolean('wallhaven-enabled'))
+                    this._downloadDeferred = true;
+                this._wallhavenCycle.cancellable.cancel();
+            }
+        }
+        this._uiActions?.setPaused(reason);
+        if (!reason) {
+            this._refreshAfterFullscreen();
+            if (this._downloadDeferred && !this._wallhavenCycle) {
+                this._downloadDeferred = false;
+                this._fetchWallhaven(true);
+            }
+        }
+    }
+
+    _recordActivity(message) {
+        if (!this._settings) return;
+        let history = [];
+        try { history = JSON.parse(this._settings.get_string('activity-log')); } catch { /* initial state */ }
+        if (!Array.isArray(history)) history = [];
+        history.unshift({time: Math.floor(GLib.get_real_time() / 1e6), message});
+        this._settings.set_string('activity-log', JSON.stringify(history.slice(0, 18)));
+    }
+
+    _publishUiStatus(status) {
+        if (!this._settings) return;
+        this._settings.set_string('ui-status', JSON.stringify(status));
+        if (status.state === 'done' || status.state === 'failed') this._recordActivity(status.message);
+    }
+
+    _downloadStatus(state, message) {
+        if (!this._settings) return;
+        this._settings.set_string('download-status', JSON.stringify({state, message}));
+        if (state === 'done' || state === 'failed') this._recordActivity(message);
+    }
+
+    _consumeUiRequest() {
+        if (!this._settings || !this._uiActions) return;
+        const payload = this._settings.get_string('ui-request');
+        if (!payload) return;
+        try {
+            const request = JSON.parse(payload);
+            const status = JSON.parse(this._settings.get_string('ui-status'));
+            if (status.id === request.id && ['done', 'failed'].includes(status.state)) return;
+            this._uiActions.submit(request);
+        } catch (error) {
+            this._publishUiStatus({state: 'failed', message: error.message});
+        }
+    }
+
+    _requestMonitorAction(action, index) {
+        this._uiActions?.submit({id: GLib.uuid_string_random(), action, monitor: this._historyKey(index)});
+    }
+
+    async _executeUiAction(request, context) {
+        const pauseEpoch = this._pauseEpoch;
+        const canContinue = () => context.canCommit() &&
+            this._pauseEpoch === pauseEpoch && !this._pauseReason();
+        if (!canContinue()) return {deferred: true};
+        if (request.action === 'restore') {
+            const original = originalDownloadBasename(request.name);
+            this._settings.set_strv('banned-images', this._settings.get_strv('banned-images')
+                .filter(name => originalDownloadBasename(name) !== original));
+            return 'Image restored to rotation. Its file was preserved.';
+        }
+        if (request.action === 'download') {
+            if (!this._settings.get_boolean('wallhaven-enabled')) throw new Error('Enable Wallhaven downloads first.');
+            this._fetchWallhaven(true);
+            return 'Download requested. See download status for the result.';
+        }
+        if (request.action === 'shuffle') {
+            this._reconcileActiveImageRoots();
+            for (const root of this._activeImageRoots())
+                this._invalidateImageCache(root);
+            await this._render(true, true, {isCurrent: canContinue});
+            if (!canContinue()) return {deferred: true};
+            return 'Wallpaper selection refreshed for all connected displays.';
+        }
+        const monitors = Main.layoutManager.monitors ?? [];
+        const index = monitors.findIndex((_m, i) => this._historyKey(i) === request.monitor);
+        if (index < 0) throw new Error('The selected display is no longer connected.');
+        if (request.action === 'apply') {
+            const file = Gio.File.new_for_path(request.path);
+            const info = await new Promise((resolve, reject) => file.query_info_async(
+                'standard::type,standard::content-type', Gio.FileQueryInfoFlags.NONE,
+                GLib.PRIORITY_DEFAULT, this._cancellable, (f, res) => {
+                    try { resolve(f.query_info_finish(res)); } catch (e) { reject(e); }
+                }));
+            if (info.get_file_type() !== Gio.FileType.REGULAR || !info.get_content_type()?.startsWith('image/'))
+                throw new Error('The selected file is not a readable image.');
+            if (!canContinue()) return {deferred: true};
+            if (this._historyKey(index) !== request.monitor) throw new Error('Display arrangement changed; choose the display again.');
+            if (this._isBannedName(file.get_basename(), this._settings.get_strv('banned-images')))
+                throw new Error('This image is excluded. Restore it to rotation first.');
+            this._renderRunner?.invalidate();
+            this._rotationRunners?.get(request.monitor)?.invalidate();
+            if (!this._swapMonitorBackground(index, monitors[index], request.path, Main.layoutManager._backgroundGroup))
+                throw new Error('The wallpaper could not be applied. Your previous image was kept.');
+            return `Wallpaper applied to ${request.monitor}.`;
+        }
+        if (request.action === 'exclude') {
+            await this._banCurrentWallpaper(index, canContinue);
+            if (!canContinue()) return {deferred: true};
+            return 'Image removed from rotation. Its file was preserved.';
+        }
+        const before = this._currentPaths?.get(request.monitor);
+        await this._rotateMonitor(index, request.action === 'previous', canContinue);
+        if (!canContinue()) return {deferred: true};
+        if (before === this._currentPaths?.get(request.monitor))
+            return request.action === 'previous' ? 'No earlier available wallpaper for this display.' : 'No different image is available. Check the folder and excluded images.';
+        return `Wallpaper updated on ${request.monitor}.`;
+    }
+
     _connect(object, signal, callback) {
         this._signals.push([object, object.connect(signal, callback)]);
     }
 
+    _clearTimer(property) {
+        if (this[property])
+            GLib.source_remove(this[property]);
+        this[property] = 0;
+    }
+
+    _nowSeconds() {
+        return Math.floor(GLib.get_real_time() / GLib.USEC_PER_SEC);
+    }
+
+    _saveNextRotationAt(deadline) {
+        if (this._settings.get_int64('next-rotation-at') !== deadline)
+            this._settings.set_int64('next-rotation-at', deadline);
+    }
+
     _scheduleTimers() {
-        for (const id of this._timeoutIds)
-            GLib.source_remove(id);
+        this._scheduleRotationTimer();
+        this._scheduleWallhavenTimer();
+    }
 
-        this._timeoutIds = [];
+    _scheduleRotationTimer(reset = false) {
+        this._clearTimer('_rotationTimeoutId');
+        if (!this._settings)
+            return;
 
-        const refreshMinutes = this._settings.get_int('refresh-minutes');
-        if (refreshMinutes > 0) {
-            this._timeoutIds.push(GLib.timeout_add_seconds(
-                GLib.PRIORITY_DEFAULT,
-                refreshMinutes * 60,
-                () => {
-                    if (!this._settings)
-                        return GLib.SOURCE_REMOVE;
+        const enabled = this._settings.get_boolean('enabled');
+        const intervalSeconds = enabled
+            ? this._settings.get_int('refresh-minutes') * 60
+            : 0;
+        const schedule = planRotation({
+            nowSeconds: this._nowSeconds(),
+            intervalSeconds,
+            savedDeadline: this._settings.get_int64('next-rotation-at'),
+            reset,
+        });
 
-                    this._queueRefresh(true, true);
-                    return GLib.SOURCE_CONTINUE;
-                }
-            ));
-        }
+        this._saveNextRotationAt(schedule.nextDeadline);
+        if (schedule.rotateNow)
+            this._queueRefresh(true, true);
+
+        if (schedule.delaySeconds > 0)
+            this._armRotationTimer(schedule.delaySeconds);
+    }
+
+    _armRotationTimer(delaySeconds) {
+        this._rotationTimeoutId = GLib.timeout_add_seconds(
+            GLib.PRIORITY_DEFAULT,
+            delaySeconds,
+            () => {
+                this._rotationTimeoutId = 0;
+                if (this._settings)
+                    this._scheduleRotationTimer();
+                return GLib.SOURCE_REMOVE;
+            }
+        );
+    }
+
+    _scheduleWallhavenTimer() {
+        this._clearTimer('_wallhavenTimeoutId');
+        if (!this._settings)
+            return;
 
         const wallhavenMinutes = this._settings.get_int('wallhaven-refresh-minutes');
-        if (wallhavenMinutes > 0) {
-            this._timeoutIds.push(GLib.timeout_add_seconds(
-                GLib.PRIORITY_DEFAULT,
-                wallhavenMinutes * 60,
-                () => {
-                    if (!this._settings)
-                        return GLib.SOURCE_REMOVE;
+        if (!this._settings.get_boolean('wallhaven-enabled') || wallhavenMinutes <= 0)
+            return;
 
-                    this._fetchWallhaven(true);
-                    return GLib.SOURCE_CONTINUE;
-                }
-            ));
-        }
+        this._wallhavenTimeoutId = GLib.timeout_add_seconds(
+            GLib.PRIORITY_DEFAULT,
+            wallhavenMinutes * 60,
+            () => {
+                if (!this._settings)
+                    return GLib.SOURCE_REMOVE;
+
+                this._fetchWallhaven(true);
+                return GLib.SOURCE_CONTINUE;
+            }
+        );
     }
 
     _addKeybindings() {
         const handlers = {
-            'wallpaper-next': () => this._rotateMonitor(this._pointerMonitor())
-                .catch(error => logError(error, 'Oh No Wallpaper: next failed')),
-            'wallpaper-previous': () => this._rotateMonitor(this._pointerMonitor(), true)
-                .catch(error => logError(error, 'Oh No Wallpaper: previous failed')),
-            'wallpaper-ban': () => this._banCurrentWallpaper(this._pointerMonitor())
-                .catch(error => logError(error, 'Oh No Wallpaper: ban failed')),
+            'wallpaper-next': () => this._requestMonitorAction('next', this._pointerMonitor()),
+            'wallpaper-previous': () => this._requestMonitorAction('previous', this._pointerMonitor()),
+            'wallpaper-ban': () => this._requestMonitorAction('exclude', this._pointerMonitor()),
         };
 
         for (const name of WALLPAPER_KEYBINDINGS) {
@@ -338,7 +593,7 @@ export default class OhNoWallpaperExtension extends ExtensionBase {
 
     // Swap a single monitor: forward picks a fresh random image, backward
     // walks that monitor's history of replaced wallpapers.
-    _rotateMonitor(monitorIndex, backward = false) {
+    _rotateMonitor(monitorIndex, backward = false, canCommit = () => true) {
         const monitorKey = this._historyKey(monitorIndex);
         let runner = this._rotationRunners?.get(monitorKey);
         if (!runner) {
@@ -346,7 +601,7 @@ export default class OhNoWallpaperExtension extends ExtensionBase {
                 (request, context) => this._performRotateMonitor(request, context),
                 {
                     onError: error => {
-                        if (this._settings)
+                        if (this._settings && !isCancellationError(error))
                             logError(error, `Oh No Wallpaper failed to rotate ${monitorKey}`);
                     },
                 }
@@ -357,11 +612,11 @@ export default class OhNoWallpaperExtension extends ExtensionBase {
         // A direct monitor action is newer than an in-flight full render.
         // The full scan may finish, but cannot overwrite this selection.
         this._renderRunner?.invalidate();
-        return runner?.request({monitorIndex, monitorKey, backward}) ?? Promise.resolve();
+        return runner?.request({monitorIndex, monitorKey, backward, canCommit}) ?? Promise.resolve();
     }
 
-    async _performRotateMonitor({monitorIndex, monitorKey, backward}, context) {
-        if (!context.isCurrent() || !this._settings?.get_boolean('enabled'))
+    async _performRotateMonitor({monitorIndex, monitorKey, backward, canCommit = () => true}, context) {
+        if (!context.isCurrent() || !canCommit() || !this._settings?.get_boolean('enabled'))
             return;
 
         const monitors = Main.layoutManager.monitors;
@@ -377,10 +632,14 @@ export default class OhNoWallpaperExtension extends ExtensionBase {
             while (path && (!GLib.file_test(path, GLib.FileTest.EXISTS) ||
                 this._isBannedName(GLib.path_get_basename(path), banned)));
         } else {
-            path = await this._selectWallpaper(monitorIndex);
+            path = await this._selectWallpaper(
+                monitorIndex,
+                false,
+                () => context.isCurrent() && canCommit()
+            );
         }
 
-        if (!path || !this._settings || !context.isCurrent() ||
+        if (!path || !this._settings || !context.isCurrent() || !canCommit() ||
             this._historyKey(monitorIndex) !== monitorKey)
             return;
 
@@ -408,10 +667,9 @@ export default class OhNoWallpaperExtension extends ExtensionBase {
         }
     }
 
-    // Ban the wallpaper currently shown on a monitor: never pick it again,
-    // delete it if it is a Wallhaven download (never curated local files),
-    // then advance that monitor to a fresh image.
-    async _banCurrentWallpaper(monitorIndex) {
+    // Exclude the current image from rotation, preserving local and downloaded
+    // files alike. Restore individual exclusions from native preferences.
+    async _banCurrentWallpaper(monitorIndex, canCommit = () => true) {
         if (!this._settings)
             return;
 
@@ -425,38 +683,33 @@ export default class OhNoWallpaperExtension extends ExtensionBase {
         const banned = new Set(this._settings.get_strv('banned-images'));
         banned.add(basename);
 
-        // Wallhaven downloads are saved with a timestamp prefix, so also ban
-        // the stable suffix or the same image would come back on the next
-        // download.
-        const suffix = basename.replace(/^\d+-/, '');
+        // Managed Wallhaven downloads carry ownership metadata in the name,
+        // so also ban the stable source basename or the same image would come
+        // back on the next download.
+        const suffix = originalDownloadBasename(basename);
         if (suffix !== basename)
             banned.add(suffix);
 
         this._settings.set_strv('banned-images', [...banned]);
         console.log(`Oh No Wallpaper: banned ${basename}`);
 
-        if (this._isWallhavenDownload(path)) {
-            try {
-                await Gio.File.new_for_path(path).delete_async(GLib.PRIORITY_DEFAULT, this._cancellable);
-            } catch (error) {
-                if (this._settings && !this._cancellable?.is_cancelled())
-                    logError(error, `Oh No Wallpaper failed to delete banned ${path}`);
-            }
-        }
-
         if (this._settings)
-            await this._rotateMonitor(monitorIndex);
+            await this._rotateMonitor(monitorIndex, false, canCommit);
     }
 
     _isWallhavenDownload(path) {
+        if (!isManagedDownloadBasename(GLib.path_get_basename(path)))
+            return false;
+
         const directories = [this._settings.get_string('wallhaven-directory')];
         const mapped = this._settings.get_value('wallhaven-directories').deep_unpack();
         directories.push(...Object.values(mapped));
+        const file = Gio.File.new_for_path(path);
 
         return directories
             .filter(Boolean)
             .map(directory => this._expandPath(directory))
-            .some(directory => path.startsWith(`${directory}/`));
+            .some(directory => file.has_prefix(Gio.File.new_for_path(directory)));
     }
 
     _isBannedName(name, banned) {
@@ -564,18 +817,31 @@ export default class OhNoWallpaperExtension extends ExtensionBase {
             return;
         const monitorSignature = this._monitorRenderSignature(monitors);
 
-        if (deferFullscreen && this._hasFullscreenMonitor(monitors.length)) {
+        if (this._pauseReason()) {
             this._fullscreenDeferredRefresh = true;
             this._fullscreenDeferredRotate = this._fullscreenDeferredRotate || rotate;
+            this._renderCurrentTopology(monitors);
             return;
         }
 
+        const renderOperation = {token: this._enableToken, rotate};
+        this._activeRender = renderOperation;
         let paths;
         try {
-            paths = await Promise.all(monitors.map((_monitor, index) => this._selectWallpaper(index, !rotate)));
+            paths = await Promise.all(monitors.map((_monitor, index) =>
+                this._selectWallpaper(index, !rotate, isCurrent)));
         } catch (error) {
             if (this._settings && !this._cancellable?.is_cancelled())
                 logError(error, 'Oh No Wallpaper failed to pick wallpapers');
+            return;
+        } finally {
+            if (this._activeRender === renderOperation)
+                this._activeRender = null;
+        }
+
+        if (this._pauseReason() && (deferFullscreen || rotate)) {
+            this._fullscreenDeferredRefresh = true;
+            this._fullscreenDeferredRotate ||= rotate;
             return;
         }
 
@@ -634,12 +900,32 @@ export default class OhNoWallpaperExtension extends ExtensionBase {
         })));
     }
 
+    _renderCurrentTopology(monitors) {
+        const group = Main.layoutManager._backgroundGroup;
+        if (!group)
+            return;
+        const liveKeys = new Set(monitors.map((_monitor, index) =>
+            this._historyKey(index)));
+        for (const actor of (this._backgroundActors ?? [])
+            .filter(item => !liveKeys.has(item._ohnoMonitorKey))) {
+            this._backgroundActors.splice(this._backgroundActors.indexOf(actor), 1);
+            actor.destroy();
+        }
+        for (let index = 0; index < monitors.length; index++) {
+            const key = this._historyKey(index);
+            const path = this._currentPaths?.get(key) ??
+                this._savedWallpaper(index);
+            if (path)
+                this._swapMonitorBackground(index, monitors[index], path, group, false);
+        }
+    }
+
     // Crossfade one monitor to `path`, retiring only that monitor's previous
     // actor(s) once the fade completes (tracked in _obsoleteActors so disable
     // can clean up an in-flight fade). Also records the replaced image in
     // history and keeps the session wallpaper (overview, lock screen) pointed
     // at the primary monitor's image.
-    _swapMonitorBackground(index, monitor, path, group) {
+    _swapMonitorBackground(index, monitor, path, group, animate = true) {
         const monitorKey = this._historyKey(index);
         const scale = this._monitorScales?.get(index) ?? monitor.geometry_scale ?? 1;
         const geometryKey = `${monitor.x},${monitor.y},${monitor.width},${monitor.height},${scale}`;
@@ -691,7 +977,7 @@ export default class OhNoWallpaperExtension extends ExtensionBase {
             }
         };
 
-        if (typeof actor.ease !== 'function') {
+        if (!animate || typeof actor.ease !== 'function') {
             actor.opacity = 255;
             retire();
         } else {
@@ -750,6 +1036,16 @@ export default class OhNoWallpaperExtension extends ExtensionBase {
         this._obsoleteActors?.clear();
     }
 
+    _settleBackgroundTransitions() {
+        for (const actor of this._backgroundActors ?? []) {
+            actor.remove_transition?.('opacity');
+            actor.opacity = 255;
+        }
+        for (const actor of this._obsoleteActors ?? [])
+            actor.destroy();
+        this._obsoleteActors?.clear();
+    }
+
     _applyPrimaryBackground(path) {
         if (!this._backgroundSettings)
             return;
@@ -774,7 +1070,7 @@ export default class OhNoWallpaperExtension extends ExtensionBase {
             return;
 
         const monitors = Main.layoutManager.monitors;
-        if (!monitors?.length || this._hasFullscreenMonitor(monitors.length))
+        if (!monitors?.length || this._pauseReason())
             return;
 
         this._fullscreenDeferredRefresh = false;
@@ -796,20 +1092,25 @@ export default class OhNoWallpaperExtension extends ExtensionBase {
         return false;
     }
 
-    async _selectWallpaper(monitorIndex, restoreCurrent = false) {
+    async _selectWallpaper(monitorIndex, restoreCurrent = false,
+        isCurrent = () => true) {
+        const settings = this._settings;
+        const enableToken = this._enableToken;
         const directory = this._directoryForMonitor(monitorIndex);
         if (!directory)
             return null;
 
         const images = await this._listImagesCached(directory);
+        if (this._settings !== settings || this._enableToken !== enableToken ||
+            !isCurrent())
+            throw new Error('wallpaper selection cancelled');
         if (images.length === 0) {
             console.log(`Oh No Wallpaper: directory for monitor ${monitorIndex} contains no matching images: ${directory}`);
             return null;
         }
 
-        // Never pick banned images; if literally everything in the directory
-        // is banned, ignore the ban list rather than render nothing.
-        const banned = this._settings.get_strv('banned-images');
+        // Excluded images remain excluded even when the directory has no alternatives.
+        const banned = settings.get_strv('banned-images');
 
         // Re-applying the recorded wallpaper (login/unlock re-enable, monitor
         // or settings changes) keeps the desktop stable — and, because the
@@ -828,7 +1129,7 @@ export default class OhNoWallpaperExtension extends ExtensionBase {
             ? images.filter(image => !this._isBannedName(GLib.path_get_basename(image), banned))
             : images;
         if (candidates.length === 0)
-            candidates = images;
+            return null; // Preserve the current background; never silently ignore exclusions.
 
         // Avoid handing out the image already showing — or just picked for a
         // sibling monitor sharing this directory — when alternatives exist.
@@ -939,6 +1240,9 @@ export default class OhNoWallpaperExtension extends ExtensionBase {
 
             this._monitorConnectors = connectors;
             this._monitorScales = scales;
+            this._settings.set_string('primary-monitor', this._historyKey(Main.layoutManager.primaryIndex));
+            this._settings.set_int('ui-api-version', 1);
+            this._consumeUiRequest();
             if (refreshAfterUpdate && this._monitorStateChanged())
                 this._queueRefresh();
         });
@@ -960,6 +1264,7 @@ export default class OhNoWallpaperExtension extends ExtensionBase {
 
         this._monitorStateKey = key;
         this._syncCurrentPathsToMonitorIdentity();
+        this._reconcileActiveImageRoots();
         this._cancelRotationRunners();
         return true;
     }
@@ -1019,7 +1324,8 @@ export default class OhNoWallpaperExtension extends ExtensionBase {
         };
     }
 
-    async _listImages(directory, depth, visited = null, scanConfig = null) {
+    async _listImages(directory, depth, visited = null, scanConfig = null,
+        scan = null) {
         const path = this._expandPath(directory);
         const file = Gio.File.new_for_path(path);
         const config = scanConfig ?? this._scanConfig();
@@ -1031,7 +1337,7 @@ export default class OhNoWallpaperExtension extends ExtensionBase {
                 'standard::name,standard::type',
                 Gio.FileQueryInfoFlags.NONE,
                 GLib.PRIORITY_DEFAULT,
-                this._cancellable
+                scan?.cancellable ?? this._cancellable
             );
         } catch (error) {
             if (error.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED))
@@ -1052,7 +1358,11 @@ export default class OhNoWallpaperExtension extends ExtensionBase {
 
         try {
             while (true) {
-                const infos = await enumerator.next_files_async(100, GLib.PRIORITY_DEFAULT, this._cancellable);
+                const infos = await enumerator.next_files_async(
+                    100,
+                    GLib.PRIORITY_DEFAULT,
+                    scan?.cancellable ?? this._cancellable
+                );
                 if (infos.length === 0)
                     break;
 
@@ -1066,7 +1376,8 @@ export default class OhNoWallpaperExtension extends ExtensionBase {
                                 childPath,
                                 depth + 1,
                                 visited,
-                                config
+                                config,
+                                scan
                             );
                             for (const child of children)
                                 images.push(child);
@@ -1088,7 +1399,11 @@ export default class OhNoWallpaperExtension extends ExtensionBase {
 
             logError(error, `Oh No Wallpaper failed to scan ${path}`);
         } finally {
-            enumerator.close_async(GLib.PRIORITY_DEFAULT, null).catch(() => {});
+            try {
+                await enumerator.close_async(GLib.PRIORITY_DEFAULT, null);
+            } catch (_error) {
+                // Preserve the scan result or cancellation error.
+            }
         }
 
         return images;
@@ -1096,9 +1411,28 @@ export default class OhNoWallpaperExtension extends ExtensionBase {
 
     async _listImagesCached(directory) {
         const expanded = this._expandPath(directory);
+        // A direct refresh can reach the new source before the debounced render
+        // callback. Retire historical roots at this boundary as well.
+        this._reconcileActiveImageRoots();
         const cached = this._imageCache?.get(expanded);
         if (cached)
             return cached.images;
+
+        let rootState = this._imageRootStates?.get(expanded);
+        if (!rootState) {
+            rootState = {
+                identity: Object.freeze({}),
+                revision: 0,
+                cancellable: null,
+            };
+            this._imageRootStates?.set(expanded, rootState);
+        }
+        const identity = rootState.identity;
+        const revision = rootState.revision;
+        const configEpoch = this._imageConfigEpoch;
+        const enableToken = this._enableToken;
+        const enableCancellable = this._cancellable;
+        const scanConfig = this._scanConfig();
 
         return this._imageLoads.run(expanded, async () => {
             // The flight begins on a microtask, so another operation may have
@@ -1107,43 +1441,77 @@ export default class OhNoWallpaperExtension extends ExtensionBase {
             if (completed)
                 return completed.images;
 
-            const generation = this._imageCacheGeneration;
+            const cancellable = new Gio.Cancellable();
+            rootState.cancellable = cancellable;
+            let parentCancellationId = 0;
+            if (enableCancellable.is_cancelled())
+                cancellable.cancel();
+            else
+                parentCancellationId = enableCancellable.connect(() =>
+                    cancellable.cancel());
+            const scan = {cancellable};
             const visited = new Set();
-            const images = await this._listImages(
-                expanded,
-                0,
-                visited,
-                this._scanConfig()
-            );
+            let images;
+            try {
+                if (this._enableToken !== enableToken ||
+                    this._imageRootStates?.get(expanded) !== rootState ||
+                    rootState.revision !== revision ||
+                    this._imageConfigEpoch !== configEpoch ||
+                    cancellable.is_cancelled() || this._pauseReason())
+                    throw new Error('wallpaper scan cancelled');
+                images = await this._listImages(
+                    expanded,
+                    0,
+                    visited,
+                    scanConfig,
+                    scan
+                );
+            } finally {
+                if (parentCancellationId)
+                    enableCancellable.disconnect(parentCancellationId);
+                if (rootState.cancellable === cancellable)
+                    rootState.cancellable = null;
+            }
 
             // Don't cache a missing root, a disabled extension, or a result
             // invalidated while the asynchronous scan was running.
-            if (visited.size === 0 || !this._imageCache ||
-                generation !== this._imageCacheGeneration)
+            if (visited.size === 0)
                 return images;
+            if (!this._imageCache || this._enableToken !== enableToken ||
+                this._imageRootStates?.get(expanded) !== rootState ||
+                rootState.identity !== identity || rootState.revision !== revision ||
+                this._imageConfigEpoch !== configEpoch || cancellable.is_cancelled())
+                throw new Error('wallpaper scan cancelled');
 
             const raced = this._imageCache.get(expanded);
             if (raced)
                 return raced.images;
 
-            const monitors = this._watchDirectories(expanded, visited);
-            this._imageCache.set(expanded, {images, monitors});
+            this._imageCache.set(expanded, {
+                images,
+                monitors: [],
+                watchers: new Map(),
+                directories: visited,
+                rootState,
+            });
+            this._rebalanceImageWatches();
             return images;
         });
     }
 
-    _watchDirectories(cacheKey, directories) {
+    _watchDirectories(cacheKey, directories, limit = MAX_WATCHED_DIRS,
+        expectedState = this._imageRootStates?.get(cacheKey)) {
         const monitors = [];
         for (const directory of directories) {
-            if (monitors.length >= MAX_WATCHED_DIRS) {
-                console.log(`Oh No Wallpaper: ${directories.size} directories under ${cacheKey} exceed the ${MAX_WATCHED_DIRS}-watch cap; files added to unwatched subdirectories may need a manual Shuffle to appear`);
+            if (monitors.length >= limit) {
                 break;
             }
 
             try {
                 const monitor = Gio.File.new_for_path(directory)
                     .monitor_directory(Gio.FileMonitorFlags.NONE, null);
-                monitor.connect('changed', () => this._invalidateImageCache(cacheKey));
+                monitor.connect('changed', () =>
+                    this._invalidateImageCache(cacheKey, expectedState));
                 monitors.push(monitor);
             } catch (error) {
                 logError(error, `Oh No Wallpaper failed to watch ${directory}`);
@@ -1153,24 +1521,82 @@ export default class OhNoWallpaperExtension extends ExtensionBase {
         return monitors;
     }
 
-    _invalidateImageCache(cacheKey) {
-        const cached = this._imageCache?.get(cacheKey);
-        if (!cached)
+    _rebalanceImageWatches() {
+        if (!this._imageCache)
             return;
+        const desired = new Map([...this._imageCache.keys()]
+            .map(root => [root, new Set()]));
+        let remaining = MAX_WATCHED_DIRS;
+        for (const root of this._imageCache.keys()) {
+            if (remaining === 0)
+                break;
+            desired.get(root).add(root);
+            remaining--;
+        }
+        for (const [root, cached] of this._imageCache) {
+            if (remaining === 0)
+                break;
+            for (const directory of cached.directories) {
+                if (directory === root)
+                    continue;
+                if (remaining === 0)
+                    break;
+                desired.get(root).add(directory);
+                remaining--;
+            }
+        }
+        for (const [root, cached] of this._imageCache) {
+            cached.watchers ??= new Map();
+            for (const [directory, monitor] of cached.watchers) {
+                if (!desired.get(root).has(directory)) {
+                    monitor.cancel();
+                    cached.watchers.delete(directory);
+                }
+            }
+            for (const directory of desired.get(root)) {
+                if (cached.watchers.has(directory))
+                    continue;
+                const [monitor] = this._watchDirectories(
+                    root,
+                    new Set([directory]),
+                    1,
+                    cached.rootState
+                );
+                if (monitor)
+                    cached.watchers.set(directory, monitor);
+            }
+            cached.monitors = [...cached.watchers.values()];
+        }
+    }
 
-        this._imageCache.delete(cacheKey);
-        this._imageCacheGeneration++;
+    _invalidateImageCache(cacheKey,
+        expectedState = this._imageRootStates?.get(cacheKey)) {
+        const rootState = this._imageRootStates?.get(cacheKey);
+        if (!rootState || rootState !== expectedState)
+            return;
+        rootState.revision++;
+        rootState.cancellable?.cancel();
+        const cached = this._imageCache?.get(cacheKey);
         this._imageLoads?.delete(cacheKey);
-        for (const monitor of cached.monitors)
-            monitor.cancel();
+        if (cached) {
+            this._imageCache.delete(cacheKey);
+            for (const monitor of cached.monitors)
+                monitor.cancel();
+            this._rebalanceImageWatches();
+        }
     }
 
     _clearImageCache() {
         if (!this._imageCache)
             return;
 
-        this._imageCacheGeneration++;
+        this._imageConfigEpoch++;
         this._imageLoads?.clear();
+
+        for (const state of this._imageRootStates?.values() ?? []) {
+            state.revision++;
+            state.cancellable?.cancel();
+        }
 
         for (const {monitors} of this._imageCache.values()) {
             for (const monitor of monitors)
@@ -1180,16 +1606,54 @@ export default class OhNoWallpaperExtension extends ExtensionBase {
         this._imageCache.clear();
     }
 
+    _cancelImageScans() {
+        for (const state of this._imageRootStates?.values() ?? []) {
+            state.revision++;
+            state.cancellable?.cancel();
+        }
+        this._imageLoads?.clear();
+    }
+
+    _activeImageRoots() {
+        const roots = new Set();
+        const monitors = Main.layoutManager.monitors ?? [];
+        for (let index = 0; index < monitors.length; index++) {
+            const root = this._directoryForMonitor(index);
+            if (root)
+                roots.add(root);
+        }
+        return roots;
+    }
+
+    _reconcileActiveImageRoots() {
+        if (!this._imageRootStates || !this._settings)
+            return;
+        const active = this._activeImageRoots();
+        for (const [root, state] of this._imageRootStates) {
+            if (active.has(root))
+                continue;
+            state.cancellable?.cancel();
+            const cached = this._imageCache?.get(root);
+            for (const monitor of cached?.monitors ?? [])
+                monitor.cancel();
+            this._imageCache?.delete(root);
+            this._imageLoads?.delete(root);
+            this._imageRootStates.delete(root);
+            this._lastSelections?.delete(root);
+        }
+        this._rebalanceImageWatches();
+    }
+
     // Never rejects: every await is wrapped, so callers may fire-and-forget.
-    async _pruneDownloadDirectory(directory) {
-        if (!this._settings)
+    async _pruneDownloadDirectory(directory, cycle = this._wallhavenCycle) {
+        if (!this._isWallhavenCycleCurrent(cycle))
             return;
 
-        const keep = this._settings.get_int('wallhaven-keep');
+        const keep = cycle.keep;
         if (keep <= 0)
             return; // 0 means keep everything.
 
-        const extensions = this._settings.get_strv('image-extensions').map(item => item.toLowerCase());
+        const extensions = cycle.extensions;
         const file = Gio.File.new_for_path(directory);
         const entries = [];
 
@@ -1198,12 +1662,12 @@ export default class OhNoWallpaperExtension extends ExtensionBase {
                 'standard::name,standard::type,time::modified',
                 Gio.FileQueryInfoFlags.NONE,
                 GLib.PRIORITY_DEFAULT,
-                this._cancellable
+                cycle.cancellable
             );
 
             try {
                 while (true) {
-                    const infos = await enumerator.next_files_async(100, GLib.PRIORITY_DEFAULT, this._cancellable);
+                    const infos = await enumerator.next_files_async(100, GLib.PRIORITY_DEFAULT, cycle.cancellable);
                     if (infos.length === 0)
                         break;
 
@@ -1211,36 +1675,48 @@ export default class OhNoWallpaperExtension extends ExtensionBase {
                         if (info.get_file_type() !== Gio.FileType.REGULAR)
                             continue;
 
-                        const name = info.get_name().toLowerCase();
+                        const basename = info.get_name();
+                        if (!isManagedDownloadBasename(basename))
+                            continue;
+
+                        const name = basename.toLowerCase();
                         if (!extensions.some(extension => name.endsWith(extension)))
                             continue;
 
                         entries.push({
-                            path: GLib.build_filenamev([directory, info.get_name()]),
+                            path: GLib.build_filenamev([directory, basename]),
                             modified: info.get_attribute_uint64('time::modified'),
                         });
                     }
                 }
             } finally {
-                enumerator.close_async(GLib.PRIORITY_DEFAULT, null).catch(() => {});
+                try {
+                    await enumerator.close_async(GLib.PRIORITY_DEFAULT, null);
+                } catch (_error) {
+                    // Preserve the directory result or cancellation error.
+                }
             }
         } catch (error) {
-            if (this._settings && !this._cancellable?.is_cancelled())
+            if (this._isWallhavenCycleCurrent(cycle))
                 logError(error, `Oh No Wallpaper failed to scan download directory ${directory}`);
             return;
         }
 
         if (entries.length <= keep)
             return;
+        if (!this._isWallhavenCycleCurrent(cycle))
+            return;
 
         entries.sort((left, right) => right.modified - left.modified);
         let pruned = 0;
         for (const entry of entries.slice(keep)) {
+            if (!this._isWallhavenCycleCurrent(cycle))
+                return;
             try {
-                await Gio.File.new_for_path(entry.path).delete_async(GLib.PRIORITY_DEFAULT, this._cancellable);
+                await Gio.File.new_for_path(entry.path).delete_async(GLib.PRIORITY_DEFAULT, cycle.cancellable);
                 pruned++;
             } catch (error) {
-                if (this._settings && !this._cancellable?.is_cancelled())
+                if (this._isWallhavenCycleCurrent(cycle))
                     logError(error, `Oh No Wallpaper failed to prune download ${entry.path}`);
             }
         }
@@ -1268,14 +1744,40 @@ export default class OhNoWallpaperExtension extends ExtensionBase {
         if (!this._settings?.get_boolean('wallhaven-enabled'))
             return;
 
-        if (this._wallhavenDownloadInProgress)
+        if (this._pauseReason()) {
+            this._downloadDeferred = true;
+            this._downloadStatus('queued', `Waiting: ${this._pauseReason()}`);
+            return;
+        }
+        if (this._wallhavenCycle)
             return;
 
         const jobs = this._wallhavenJobs();
-        if (jobs.length === 0)
+        if (jobs.length === 0) {
+            this._downloadStatus('failed', 'Choose a download folder first.');
             return;
+        }
 
+        const cancellable = new Gio.Cancellable();
+        const enableCancellable = this._cancellable;
+        const parentCancellationId = enableCancellable.connect(() =>
+            cancellable.cancel());
         const cycle = {
+            token: this._enableToken,
+            settings: this._settings,
+            session: this._session,
+            cancellable,
+            enableCancellable,
+            parentCancellationId,
+            nameLoads: new SingleFlightMap(),
+            reservations: new Map(),
+            apiKey: this._settings.get_string('wallhaven-api-key'),
+            categories: this._settings.get_string('wallhaven-categories'),
+            purity: this._settings.get_string('wallhaven-purity'),
+            sorting: this._settings.get_string('wallhaven-sorting'),
+            keep: this._settings.get_int('wallhaven-keep'),
+            extensions: this._settings.get_strv('image-extensions')
+                .map(item => item.toLowerCase()),
             total: jobs.length,
             pending: jobs.length,
             successful: 0,
@@ -1289,32 +1791,47 @@ export default class OhNoWallpaperExtension extends ExtensionBase {
 
             cycle.pending--;
             if (cycle.pending === 0)
-                this._completeWallhavenFetch(cycle, deferRefresh);
+                void this._completeWallhavenFetch(cycle, deferRefresh);
         };
 
         this._wallhavenDownloadInProgress = true;
-        this._downloadNameLoads.clear();
-        this._wallhavenReservations.clear();
+        this._wallhavenCycle = cycle;
+        this._downloadStatus('working', `Downloading for ${jobs.length} destination(s)…`);
         for (const job of jobs) {
             let finished = false;
-            this._fetchWallhavenJob(job, result => {
+            this._fetchWallhavenJob(Object.freeze({...job}), result => {
                 if (finished)
                     return;
                 finished = true;
                 finish(result);
-            });
+            }, cycle);
         }
+    }
+
+    _isWallhavenCycleCurrent(cycle) {
+        return Boolean(cycle) && this._enableToken === cycle.token &&
+            this._wallhavenCycle === cycle && this._settings === cycle.settings &&
+            this._session === cycle.session && !cycle.cancellable.is_cancelled();
     }
 
     async _completeWallhavenFetch(cycle, deferRefresh) {
         try {
+            if (!this._isWallhavenCycleCurrent(cycle))
+                return;
+            this._downloadStatus(cycle.successful === cycle.total ? 'done' : 'failed',
+                cycle.successful === cycle.total
+                    ? `${cycle.downloadedDirectories.size} destination(s) updated. Local images are ready for rotation.`
+                    : `Download failed for ${cycle.total - cycle.successful} destination(s). Check your connection, search, or API key.`);
             await Promise.all([...cycle.downloadedDirectories]
-                .map(directory => this._pruneDownloadDirectory(directory)));
+                .map(directory => this._pruneDownloadDirectory(directory, cycle)));
+
+            if (!this._isWallhavenCycleCurrent(cycle))
+                return;
 
             for (const directory of cycle.downloadedDirectories)
                 this._invalidateImageCache(directory);
 
-            if (this._settings && !this._cancellable?.is_cancelled()) {
+            if (this._isWallhavenCycleCurrent(cycle)) {
                 // A failed request remains due and will retry later. A valid
                 // response with no unseen result still counts as a successful
                 // check and avoids hammering the service every unlock.
@@ -1329,12 +1846,23 @@ export default class OhNoWallpaperExtension extends ExtensionBase {
                     this._queueRefresh(deferRefresh, true);
             }
         } catch (error) {
-            if (this._settings && !this._cancellable?.is_cancelled())
+            if (this._isWallhavenCycleCurrent(cycle))
                 logError(error, 'Oh No Wallpaper failed to finish Wallhaven maintenance');
         } finally {
-            this._wallhavenDownloadInProgress = false;
-            this._downloadNameLoads?.clear();
-            this._wallhavenReservations?.clear();
+            cycle.nameLoads.clear();
+            cycle.reservations.clear();
+            if (cycle.parentCancellationId)
+                cycle.enableCancellable.disconnect(cycle.parentCancellationId);
+            if (this._wallhavenCycle === cycle) {
+                this._wallhavenCycle = null;
+                this._wallhavenDownloadInProgress = false;
+                if (this._downloadDeferred && this._enableToken === cycle.token &&
+                    !this._pauseReason() &&
+                    this._settings?.get_boolean('wallhaven-enabled')) {
+                    this._downloadDeferred = false;
+                    this._fetchWallhaven(true);
+                }
+            }
         }
     }
 
@@ -1373,19 +1901,27 @@ export default class OhNoWallpaperExtension extends ExtensionBase {
         return jobs;
     }
 
-    _fetchWallhavenJob(job, finish) {
+    _fetchWallhavenJob(job, finish, cycle = this._wallhavenCycle) {
         // With random sorting Wallhaven already returns a fresh set on page
         // 1; guessing a deep page only risks overshooting narrow queries.
-        const sorting = this._settings.get_string('wallhaven-sorting');
+        if (!this._isWallhavenCycleCurrent(cycle)) {
+            finish({successful: false});
+            return;
+        }
+        const sorting = cycle.sorting;
         const page = sorting === 'random' ? 1 : Math.floor(Math.random() * 10) + 1;
 
-        this._searchWallhaven(job, page, true, finish);
+        this._searchWallhaven(job, page, true, finish, cycle);
     }
 
     // Every exit path calls finish() exactly once — including synchronous
     // dispatch failures — or _wallhavenDownloadInProgress wedges forever.
-    _searchWallhaven(job, page, allowPageRetry, finish) {
-        const url = this._wallhavenSearchUrl(job, page);
+    _searchWallhaven(job, page, allowPageRetry, finish, cycle) {
+        if (!this._isWallhavenCycleCurrent(cycle)) {
+            finish({successful: false});
+            return;
+        }
+        const url = this._wallhavenSearchUrl(job, page, cycle);
         const message = Soup.Message.new('GET', url);
 
         if (!message) {
@@ -1394,18 +1930,22 @@ export default class OhNoWallpaperExtension extends ExtensionBase {
             return;
         }
 
-        const apiKey = this._settings.get_string('wallhaven-api-key');
+        const apiKey = cycle.apiKey;
         if (apiKey)
             message.request_headers.append('X-API-Key', apiKey);
 
         try {
-            this._session.send_and_read_async(
+            cycle.session.send_and_read_async(
                 message,
                 GLib.PRIORITY_DEFAULT,
-                this._cancellable,
+                cycle.cancellable,
                 (session, result) => {
                     try {
                         const bytes = session.send_and_read_finish(result);
+                        if (!this._isWallhavenCycleCurrent(cycle)) {
+                            finish({successful: false});
+                            return;
+                        }
                         this._assertSuccessfulResponse(message, 'Wallhaven search');
                         const payload = JSON.parse(new TextDecoder().decode(bytes.toArray()));
                         const items = payload.data ?? [];
@@ -1415,7 +1955,7 @@ export default class OhNoWallpaperExtension extends ExtensionBase {
                             // retry once inside the range the API reports.
                             const lastPage = Number(payload.meta?.last_page ?? 0);
                             if (allowPageRetry && lastPage >= 1 && page > lastPage) {
-                                this._searchWallhaven(job, Math.floor(Math.random() * lastPage) + 1, false, finish);
+                                this._searchWallhaven(job, Math.floor(Math.random() * lastPage) + 1, false, finish, cycle);
                                 return;
                             }
 
@@ -1423,26 +1963,31 @@ export default class OhNoWallpaperExtension extends ExtensionBase {
                             return;
                         }
 
-                        this._pickFreshWallhavenItem(items, job.directory).then(item => {
+                        this._pickFreshWallhavenItem(items, job.directory, cycle).then(item => {
+                            if (!this._isWallhavenCycleCurrent(cycle)) {
+                                finish({successful: false});
+                                return;
+                            }
                             if (item?.path) {
-                                this._downloadWallhavenImage(item.path, job.directory, finish);
+                                this._downloadWallhavenImage(item.path, job.directory, finish, cycle);
                             } else {
                                 finish({successful: true});
                             }
                         }).catch(error => {
-                            if (this._settings && !this._cancellable?.is_cancelled())
+                            if (this._isWallhavenCycleCurrent(cycle))
                                 logError(error, 'Oh No Wallpaper failed to select a Wallhaven result');
                             finish({successful: false});
                         });
                     } catch (error) {
-                        if (this._settings && !this._cancellable?.is_cancelled())
+                        if (this._isWallhavenCycleCurrent(cycle))
                             logError(error, 'Oh No Wallpaper failed to query Wallhaven');
                         finish({successful: false});
                     }
                 }
             );
         } catch (error) {
-            logError(error, 'Oh No Wallpaper failed to query Wallhaven');
+            if (this._isWallhavenCycleCurrent(cycle))
+                logError(error, 'Oh No Wallpaper failed to query Wallhaven');
             finish({successful: false});
         }
     }
@@ -1466,18 +2011,20 @@ export default class OhNoWallpaperExtension extends ExtensionBase {
     // Choose a search result that is not already on disk and not banned, so
     // a fetch yields something new instead of a timestamped duplicate.
     // Never rejects.
-    async _pickFreshWallhavenItem(items, directory) {
-        const existing = await this._downloadNameLoads.run(
+    async _pickFreshWallhavenItem(items, directory, cycle) {
+        const existing = await cycle.nameLoads.run(
             directory,
-            () => this._existingDownloadNames(directory)
+            () => this._existingDownloadNames(directory, cycle)
         );
+        if (!this._isWallhavenCycleCurrent(cycle))
+            throw new Error('Wallhaven fetch cancelled');
         const unavailable = stableDownloadedNames(existing);
-        let reserved = this._wallhavenReservations.get(directory);
+        let reserved = cycle.reservations.get(directory);
         if (!reserved) {
             reserved = new Set();
-            this._wallhavenReservations.set(directory, reserved);
+            cycle.reservations.set(directory, reserved);
         }
-        const banned = this._settings?.get_strv('banned-images') ?? [];
+        const banned = cycle.settings.get_strv('banned-images');
         const shuffled = shuffledCopy(items);
 
         for (const item of shuffled) {
@@ -1500,7 +2047,7 @@ export default class OhNoWallpaperExtension extends ExtensionBase {
     }
 
     // Never rejects; a missing directory just means nothing to dedupe against.
-    async _existingDownloadNames(directory) {
+    async _existingDownloadNames(directory, cycle) {
         const names = new Set();
 
         try {
@@ -1508,12 +2055,12 @@ export default class OhNoWallpaperExtension extends ExtensionBase {
                 'standard::name',
                 Gio.FileQueryInfoFlags.NONE,
                 GLib.PRIORITY_DEFAULT,
-                this._cancellable
+                cycle.cancellable
             );
 
             try {
                 while (true) {
-                    const infos = await enumerator.next_files_async(100, GLib.PRIORITY_DEFAULT, this._cancellable);
+                    const infos = await enumerator.next_files_async(100, GLib.PRIORITY_DEFAULT, cycle.cancellable);
                     if (infos.length === 0)
                         break;
 
@@ -1521,16 +2068,22 @@ export default class OhNoWallpaperExtension extends ExtensionBase {
                         names.add(info.get_name());
                 }
             } finally {
-                enumerator.close_async(GLib.PRIORITY_DEFAULT, null).catch(() => {});
+                try {
+                    await enumerator.close_async(GLib.PRIORITY_DEFAULT, null);
+                } catch (_error) {
+                    // Preserve the prune result or cancellation error.
+                }
             }
-        } catch (_error) {
+        } catch (error) {
+            if (error.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED))
+                throw error;
             // Missing/unreadable directory: nothing to deduplicate against.
         }
 
         return names;
     }
 
-    _downloadWallhavenImage(url, directory, finish) {
+    _downloadWallhavenImage(url, directory, finish, cycle) {
         const message = Soup.Message.new('GET', url);
 
         if (!message) {
@@ -1539,26 +2092,34 @@ export default class OhNoWallpaperExtension extends ExtensionBase {
             return;
         }
 
-        this._sendDownloadRequest(message, url, directory)
+        this._sendDownloadRequest(message, url, directory, cycle)
             .then(() => finish({
                 successful: true,
                 downloaded: true,
                 directory,
             }))
             .catch(error => {
-                if (this._settings && !this._cancellable?.is_cancelled())
+                if (this._isWallhavenCycleCurrent(cycle))
                     logError(error, `Oh No Wallpaper failed to download ${url}`);
                 finish({successful: false});
             });
     }
 
-    async _sendDownloadRequest(message, url, directory) {
+    async _sendDownloadRequest(message, url, directory, cycle) {
+        if (!this._isWallhavenCycleCurrent(cycle))
+            throw new Error('Wallhaven fetch cancelled');
         GLib.mkdir_with_parents(directory, 0o755);
 
-        const basename = safeDownloadBasename(url, `${Date.now()}.jpg`);
+        const timestamp = Date.now();
+        const basename = safeDownloadBasename(url);
+        const targetBasename = createManagedDownloadBasename(
+            basename,
+            timestamp,
+            GLib.uuid_string_random()
+        );
         const targetPath = GLib.build_filenamev([
             directory,
-            `${Date.now()}-${basename}`,
+            targetBasename,
         ]);
         const temporaryPath = GLib.build_filenamev([
             directory,
@@ -1571,12 +2132,14 @@ export default class OhNoWallpaperExtension extends ExtensionBase {
         let moved = false;
 
         try {
-            input = await this._session.send_async(
+            input = await cycle.session.send_async(
                 message,
                 GLib.PRIORITY_DEFAULT,
-                this._cancellable
+                cycle.cancellable
             );
             this._assertSuccessfulResponse(message, 'Wallhaven image download', true);
+            if (!this._isWallhavenCycleCurrent(cycle))
+                throw new Error('Wallhaven fetch cancelled');
 
             const contentLength = message.get_response_headers().get_content_length();
             if (contentLength === 0)
@@ -1587,20 +2150,22 @@ export default class OhNoWallpaperExtension extends ExtensionBase {
                 false,
                 Gio.FileCreateFlags.PRIVATE | Gio.FileCreateFlags.REPLACE_DESTINATION,
                 GLib.PRIORITY_DEFAULT,
-                this._cancellable
+                cycle.cancellable
             );
             const bytesWritten = await output.splice_async(
                 input,
                 Gio.OutputStreamSpliceFlags.CLOSE_SOURCE |
                     Gio.OutputStreamSpliceFlags.CLOSE_TARGET,
                 GLib.PRIORITY_DEFAULT,
-                this._cancellable
+                cycle.cancellable
             );
             input = null;
             output = null;
 
             if (bytesWritten <= 0)
                 throw new Error('Wallhaven image download wrote no data');
+            if (!this._isWallhavenCycleCurrent(cycle))
+                throw new Error('Wallhaven fetch cancelled');
 
             // The temporary file lives beside the target, making this final
             // rename atomic on the destination filesystem. Readers can never
@@ -1609,7 +2174,7 @@ export default class OhNoWallpaperExtension extends ExtensionBase {
                 targetFile,
                 Gio.FileCopyFlags.OVERWRITE,
                 GLib.PRIORITY_DEFAULT,
-                this._cancellable,
+                cycle.cancellable,
                 null
             );
             moved = true;
@@ -1640,12 +2205,12 @@ export default class OhNoWallpaperExtension extends ExtensionBase {
         }
     }
 
-    _wallhavenSearchUrl(job, page) {
+    _wallhavenSearchUrl(job, page, cycle = this._wallhavenCycle) {
         const params = {
             q: job.query,
-            categories: this._settings.get_string('wallhaven-categories'),
-            purity: this._settings.get_string('wallhaven-purity'),
-            sorting: this._settings.get_string('wallhaven-sorting'),
+            categories: cycle.categories,
+            purity: cycle.purity,
+            sorting: cycle.sorting,
             atleast: job.atleast,
             page: String(Math.max(1, page)),
         };

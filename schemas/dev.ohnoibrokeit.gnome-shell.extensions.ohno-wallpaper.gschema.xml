@@ -1,6 +1,14 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <schemalist>
   <schema id="dev.ohnoibrokeit.gnome-shell.extensions.ohno-wallpaper" path="/dev/ohnoibrokeit/gnome-shell/extensions/ohno-wallpaper/">
+    <key name="primary-monitor" type="s"><default>''</default><summary>Primary display connector, published by the engine</summary></key>
+    <key name="ui-api-version" type="i"><default>0</default><summary>Active native preferences action API</summary></key>
+    <key name="ui-request" type="s"><default>''</default><summary>Versioned native preferences action</summary></key>
+    <key name="ui-status" type="s"><default>'{}'</default><summary>Last preferences action result</summary></key>
+    <key name="download-status" type="s"><default>'{}'</default><summary>Last download progress and result</summary></key>
+    <key name="activity-log" type="s"><default>'[]'</default><summary>Recent wallpaper events</summary></key>
+    <key name="pause-updates" type="b"><default>false</default><summary>Pause wallpaper changes</summary></key>
+    <key name="effective-pause-reason" type="s"><default>''</default><summary>Current reason wallpaper changes are deferred</summary></key>
     <key name="enabled" type="b">
       <default>true</default>
       <summary>Enable wallpaper management</summary>
@@ -31,6 +39,11 @@
       <range min="0" max="1440"/>
       <summary>Wallpaper refresh interval</summary>
       <description>Minutes between automatic wallpaper refreshes. Zero disables timed refresh.</description>
+    </key>
+    <key name="next-rotation-at" type="x">
+      <default>0</default>
+      <summary>Next wallpaper rotation time</summary>
+      <description>Unix timestamp of the next automatic wallpaper rotation. Managed by the extension so locking, unlocking, or restarting GNOME Shell does not reset the refresh interval.</description>
     </key>
     <key name="shuffle-token" type="i">
       <default>0</default>
@@ -134,7 +147,7 @@
     </key>
     <key name="wallpaper-ban" type="as">
       <default>['&lt;Super&gt;&lt;Alt&gt;b']</default>
-      <summary>Ban the wallpaper on the monitor under the pointer</summary>
+      <summary>Remove the wallpaper under the pointer from rotation, preserving its file</summary>
     </key>
     <key name="wallhaven-last-fetch" type="x">
       <default>0</default>

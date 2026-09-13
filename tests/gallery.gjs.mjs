@@ -1,0 +1,13 @@
+import Gio from 'gi://Gio';
+import GLib from 'gi://GLib';
+import {listGalleryImages} from '../gallery.js';
+const root=GLib.dir_make_tmp('ohno-gallery-test-XXXXXX');
+GLib.mkdir_with_parents(`${root}/nested`,0o700);
+for(const name of ['one.png','two.JPG','ignore.txt','nested/three.webp'])GLib.file_set_contents(`${root}/${name}`,'fixture');
+const shallow=await listGalleryImages(root,{recursive:false});
+if(shallow.paths.length!==2)throw Error('Nonrecursive scan included nested or non-image files');
+const deep=await listGalleryImages(root,{recursive:true,limit:2});
+if(deep.paths.length!==2||!deep.truncated)throw Error('Gallery scan did not respect its bound');
+for(const name of ['one.png','two.JPG','ignore.txt','nested/three.webp','nested'])Gio.File.new_for_path(`${root}/${name}`).delete(null);
+Gio.File.new_for_path(root).delete(null);
+print('ok - bounded image gallery and recursive selection');
